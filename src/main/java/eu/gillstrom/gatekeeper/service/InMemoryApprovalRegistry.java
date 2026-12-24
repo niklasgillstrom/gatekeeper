@@ -46,6 +46,9 @@ public class InMemoryApprovalRegistry implements ApprovalRegistry {
      */
     private final Object confirmLock = new Object();
 
+    /** The entries that hold a certificate, by serial and by key and Swish number. */
+    private final CertificateIndex certificates = new CertificateIndex();
+
     public InMemoryApprovalRegistry() {
         log.info("InMemoryApprovalRegistry initialised (gatekeeper.registry.mode=in-memory). "
                 + "State is lost on restart; do not deploy to production. Set "
@@ -118,7 +121,11 @@ public class InMemoryApprovalRegistry implements ApprovalRegistry {
             entry.setStatus(null); // Awaiting confirmation
         }
 
-        entries.put(verificationId, entry);
+        // A verificationId is registered once. A second registration would
+        // put the entry back as it was first written, without what followed.
+        if (entries.putIfAbsent(verificationId, entry) != null) {
+            throw new IllegalStateException("verificationId '" + verificationId + "' is already registered");
+        }
         return entry;
     }
 
@@ -129,9 +136,21 @@ public class InMemoryApprovalRegistry implements ApprovalRegistry {
                                            String actualPublicKeyFingerprint,
                                            boolean publicKeyMatch,
                                            IssuedCertificate issuedCertificate) {
+        return confirm(verificationId, submittedNonce, issued, actualPublicKeyFingerprint, publicKeyMatch,
+                issuedCertificate, IssuerStatement.NONE);
+    }
+
+    @Override
+    public Optional<RegistryEntry> confirm(String verificationId,
+                                           String submittedNonce,
+                                           boolean issued,
+                                           String actualPublicKeyFingerprint,
+                                           boolean publicKeyMatch,
+                                           IssuedCertificate issuedCertificate,
+                                           IssuerStatement statement) {
         synchronized (confirmLock) {
             return confirmLocked(verificationId, submittedNonce, issued,
-                    actualPublicKeyFingerprint, publicKeyMatch, issuedCertificate);
+                    actualPublicKeyFingerprint, publicKeyMatch, issuedCertificate, statement);
         }
     }
 
@@ -140,7 +159,8 @@ public class InMemoryApprovalRegistry implements ApprovalRegistry {
                                                   boolean issued,
                                                   String actualPublicKeyFingerprint,
                                                   boolean publicKeyMatch,
-                                                  IssuedCertificate issuedCertificate) {
+                                                  IssuedCertificate issuedCertificate,
+                                                  IssuerStatement statement) {
         RegistryEntry entry = entries.get(verificationId);
         if (entry == null) {
             return Optional.empty();
@@ -153,14 +173,19 @@ public class InMemoryApprovalRegistry implements ApprovalRegistry {
                 || !java.security.MessageDigest.isEqual(
                         expectedNonce.getBytes(java.nio.charset.StandardCharsets.UTF_8),
                         submittedNonce.getBytes(java.nio.charset.StandardCharsets.UTF_8))) {
-            log.warn("Nonce mismatch on confirm for verificationId={} — possible Step-7 replay attempt", verificationId);
+            log.warn("Nonce mismatch on confirm for verificationId={} — possible Step-7 replay attempt", eu.gillstrom.gatekeeper.util.LogText.of(verificationId));
             throw new NonceMismatchException(verificationId);
         }
 
-        // An issued certificate is stored on one entry only. Checked before
-        // the nonce is spent: a refused confirmation changes nothing.
+        // An issued certificate is stored on one entry only, and a key has
+        // one certificate for a Swish number. Checked before the nonce is
+        // spent: a refused confirmation changes nothing.
         if (issuedCertificate != null && entry.isCompliant() && issued && publicKeyMatch) {
-            ApprovalRegistry.requireCertificateNotRegistered(entries.values(), verificationId, issuedCertificate);
+            ApprovalRegistry.requireCertificateNotRegistered(
+                    certificates.withSerialOf(issuedCertificate), verificationId, issuedCertificate);
+            ApprovalRegistry.requireKeyWithoutCertificate(
+                    certificates.withKeyAndNumber(entry.getPublicKeyFingerprint(), entry.getCustomerSwishNumber()),
+                    entry);
         }
 
         // The nonce has now been spent. Clearing it makes confirm single-use:
@@ -171,6 +196,7 @@ public class InMemoryApprovalRegistry implements ApprovalRegistry {
 
         entry.setConfirmationTimestamp(Instant.now().toString());
         entry.setCertificateReceived(issued);
+        ApprovalRegistry.applyIssuerStatement(entry, issued, statement);
 
         if (entry.isCompliant() && issued && publicKeyMatch) {
             entry.setStatus(RegistryStatus.VERIFIED_AND_ISSUED);
@@ -179,6 +205,8 @@ public class InMemoryApprovalRegistry implements ApprovalRegistry {
                 entry.setIssuedCertificatePem(issuedCertificate.pem());
                 entry.setIssuedCertificateSerial(issuedCertificate.serialHex());
                 entry.setIssuedCertificateIssuerDn(issuedCertificate.issuerDn());
+                // Last: a lookup finds the entry once everything it reads is set.
+                certificates.add(entry);
             }
         } else if (entry.isCompliant() && issued && !publicKeyMatch) {
             entry.setStatus(RegistryStatus.ANOMALY_PUBLIC_KEY_MISMATCH);
@@ -219,6 +247,30 @@ public class InMemoryApprovalRegistry implements ApprovalRegistry {
             String changedAt = Instant.now().toString();
             ApprovalRegistry.applyStatusChange(entry, target, changedAt, reason, successorVerificationId);
             return StatusChange.applied(current, target, changedAt);
+        }
+    }
+
+    /**
+     * {@inheritDoc}
+     *
+     * <p>Runs under the same lock as {@link #confirm} and
+     * {@link #changeStatus}.</p>
+     */
+    @Override
+    public StatusChange reinstate(String verificationId, String reason) {
+        synchronized (confirmLock) {
+            RegistryEntry entry = entries.get(verificationId);
+            if (entry == null) {
+                return StatusChange.notFound();
+            }
+            RegistryStatus current = entry.getStatus();
+            if (current != RegistryStatus.REVOKED) {
+                return StatusChange.refused(current);
+            }
+            RegistryStatus restored = ApprovalRegistry.statusAfterReinstatement(entry);
+            String changedAt = Instant.now().toString();
+            ApprovalRegistry.applyReinstatement(entry, restored, changedAt, reason);
+            return StatusChange.applied(current, restored, changedAt);
         }
     }
 
@@ -283,9 +335,15 @@ public class InMemoryApprovalRegistry implements ApprovalRegistry {
 
     @Override
     public Optional<RegistryEntry> findByIssuedCertificate(BigInteger serial, X500Principal issuer) {
-        return entries.values().stream()
+        return certificates.withSerial(serial).stream()
                 .filter(e -> ApprovalRegistry.issuedCertificateMatches(e, serial, issuer))
                 .max(ApprovalRegistry.certificatePrecedence());
+    }
+
+    @Override
+    public Optional<RegistryEntry> findCertificateHolder(String publicKeyFingerprint, String customerSwishNumber) {
+        // The index holds an entry under a key and a number only once it stores a certificate for them.
+        return certificates.withKeyAndNumber(publicKeyFingerprint, customerSwishNumber).stream().findFirst();
     }
 
     @Override

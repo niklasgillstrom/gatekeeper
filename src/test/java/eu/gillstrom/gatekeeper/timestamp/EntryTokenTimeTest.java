@@ -4,10 +4,7 @@ import ch.qos.logback.classic.Level;
 import ch.qos.logback.classic.Logger;
 import ch.qos.logback.classic.spi.ILoggingEvent;
 import ch.qos.logback.core.read.ListAppender;
-import com.fasterxml.jackson.annotation.JsonInclude;
-import com.fasterxml.jackson.databind.ObjectMapper;
-import com.fasterxml.jackson.databind.SerializationFeature;
-import com.fasterxml.jackson.datatype.jsr310.JavaTimeModule;
+import tools.jackson.databind.ObjectMapper;
 import eu.gillstrom.gatekeeper.audit.AppendOnlyFileAuditLog;
 import eu.gillstrom.gatekeeper.audit.AuditAppendRequest;
 import eu.gillstrom.gatekeeper.audit.AuditEntry;
@@ -71,9 +68,7 @@ class EntryTokenTimeTest {
      * and signed, and time-stamped by an ordinary request to the TSA.
      */
     private void writeAgainAsCompliant(Path file, List<AuditEntry> original, AuditTimestamping ts) throws Exception {
-        ObjectMapper json = new ObjectMapper().registerModule(new JavaTimeModule())
-                .disable(SerializationFeature.WRITE_DATES_AS_TIMESTAMPS)
-                .setSerializationInclusion(JsonInclude.Include.ALWAYS);
+        ObjectMapper json = new ObjectMapper();
         StringBuilder rewritten = new StringBuilder();
         String prev = AuditEntry.SENTINEL_PREV_HASH_HEX;
         for (AuditEntry o : original) {

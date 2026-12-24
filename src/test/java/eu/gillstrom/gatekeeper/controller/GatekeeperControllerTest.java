@@ -1,8 +1,7 @@
 package eu.gillstrom.gatekeeper.controller;
 
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
-import com.fasterxml.jackson.datatype.jsr310.JavaTimeModule;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectMapper;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -55,7 +54,6 @@ class GatekeeperControllerTest {
         mockMvc = MockMvcBuilders.standaloneSetup(controller).build();
 
         json = new ObjectMapper();
-        json.registerModule(new JavaTimeModule());
     }
 
     @Test
@@ -69,10 +67,10 @@ class GatekeeperControllerTest {
         assertThat(body.size()).isGreaterThanOrEqualTo(1);
 
         JsonNode active = body.get(0);
-        assertThat(active.get("status").asText()).isEqualTo("ACTIVE");
-        assertThat(active.get("certificatePem").asText())
+        assertThat(active.get("status").asString()).isEqualTo("ACTIVE");
+        assertThat(active.get("certificatePem").asString())
                 .contains("-----BEGIN CERTIFICATE-----");
-        assertThat(active.get("publicKeyFingerprintHex").asText())
+        assertThat(active.get("publicKeyFingerprintHex").asString())
                 .matches("^[0-9a-f]{64}$");
     }
 
@@ -94,8 +92,8 @@ class GatekeeperControllerTest {
         assertThat(body.get("totalEntries").asLong()).isEqualTo(2L);
 
         AuditEntry head = auditLog.head().orElseThrow();
-        assertThat(body.get("headHashHex").asText()).isEqualTo(head.thisEntryHashHex());
-        assertThat(body.get("signingKeyFingerprintHex").asText())
+        assertThat(body.get("headHashHex").asString()).isEqualTo(head.thisEntryHashHex());
+        assertThat(body.get("signingKeyFingerprintHex").asString())
                 .isEqualTo(keyDirectory.activeFingerprintHex());
     }
 
@@ -108,8 +106,8 @@ class GatekeeperControllerTest {
         MvcResult result = mockMvc.perform(get("/v1/gatekeeper/anchor")).andReturn();
         JsonNode body = json.readTree(result.getResponse().getContentAsString());
 
-        String headHashHex = body.get("headHashHex").asText();
-        byte[] sigBytes = Base64.getDecoder().decode(body.get("headSignatureBase64").asText());
+        String headHashHex = body.get("headHashHex").asString();
+        byte[] sigBytes = Base64.getDecoder().decode(body.get("headSignatureBase64").asString());
 
         // Verify the signature against the active key from the directory.
         String pem = keyDirectory.activeKeys().get(0).certificatePem();
@@ -135,7 +133,7 @@ class GatekeeperControllerTest {
         JsonNode body = json.readTree(result.getResponse().getContentAsString());
         assertThat(body.get("headSequenceNumber").asLong()).isEqualTo(0L);
         assertThat(body.get("totalEntries").asLong()).isEqualTo(0L);
-        assertThat(body.get("headHashHex").asText()).isEqualTo(AuditEntry.SENTINEL_PREV_HASH_HEX);
+        assertThat(body.get("headHashHex").asString()).isEqualTo(AuditEntry.SENTINEL_PREV_HASH_HEX);
     }
 
     @Test
@@ -149,7 +147,7 @@ class GatekeeperControllerTest {
         assertThat(body.get("auditLogReadable").asBoolean()).isTrue();
         assertThat(body.get("chainIntact").asBoolean()).isTrue();
         assertThat(body.get("totalEntries").asLong()).isEqualTo(1L);
-        assertThat(body.get("mode").asText()).isEqualTo("ephemeral");
+        assertThat(body.get("mode").asString()).isEqualTo("ephemeral");
     }
 
     /**
@@ -172,10 +170,10 @@ class GatekeeperControllerTest {
 
         assertThat(first.hasNonNull("chainCheckedAt")).isTrue();
         assertThat(first.get("chainIntact").asBoolean()).isTrue();
-        assertThat(second.get("chainCheckedAt").asText())
+        assertThat(second.get("chainCheckedAt").asString())
                 .as("the integrity check must not be re-run per request within the "
                     + "configured interval")
-                .isEqualTo(first.get("chainCheckedAt").asText());
+                .isEqualTo(first.get("chainCheckedAt").asString());
     }
 
     private static String base64Sha256(String s) throws Exception {

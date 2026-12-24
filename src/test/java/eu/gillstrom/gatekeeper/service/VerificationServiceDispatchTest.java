@@ -95,6 +95,8 @@ class VerificationServiceDispatchTest {
 
     private static VerificationRequest request(String vendor, String attestationData, List<String> chain) {
         VerificationRequest request = new VerificationRequest();
+        request.setCustomerOrganisationNumber("5569743098");
+        request.setCustomerSwishNumber("1231015932");
         request.setPublicKey(PUBLIC_KEY_PEM);
         request.setHsmVendor(vendor);
         request.setAttestationData(attestationData);

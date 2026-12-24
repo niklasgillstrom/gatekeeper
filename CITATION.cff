@@ -61,14 +61,20 @@ abstract: >-
   is not there stops start-up; and an attestation the vendor verification
   refused carries no article bit. PIT detects every mutant of the 1.8.0 code
   as well.
+  Version 1.9.0 moves to the dependency versions current in December 2026
+  and replaces Jackson 2 with Jackson 3. It refuses to start on a registry
+  journal with a damaged line, which until then was skipped even when it
+  recorded a revocation, bounds the exchange with the time-stamping
+  authority as a whole, and chooses the rate-limit bucket from the endpoint
+  instead of the URI as written.
   Its audit log is one of the four data sources of the data-minimised
   quadruple-triangulation model: at settlement time only digest,
   signature, and certificate identifiers traverse the supervisor boundary
   — transaction payload content is never exposed to the supervisor. Companions: hsm (financial-entity-side HSM
   attestation verification) and railgate (central-bank settlement-rail
   enforcement).
-version: "1.8.0"
-date-released: "2026-11-10"
+version: "1.9.0"
+date-released: "2026-12-24"
 license: MIT
 repository-code: "https://github.com/niklasgillstrom/gatekeeper"
 authors:

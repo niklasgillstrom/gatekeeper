@@ -154,12 +154,12 @@ class SecurosysVerifierTest {
     @Test
     void verifyChainValidatesAgainstThePinnedRoot() throws Exception {
         // It returned true for any input until 1.6.0.
-        var node = new com.fasterxml.jackson.databind.ObjectMapper().readTree(java.nio.file.Files.readString(java.nio.file.Path.of("src/test/resources/fixtures/securosys/request.json")));
+        var node = new tools.jackson.databind.ObjectMapper().readTree(java.nio.file.Files.readString(java.nio.file.Path.of("src/test/resources/fixtures/securosys/request.json")));
         java.util.List<X509Certificate> real = new java.util.ArrayList<>();
         var cf = java.security.cert.CertificateFactory.getInstance("X.509");
         for (var pem : node.get("attestationCertChain")) {
             real.add((X509Certificate) cf.generateCertificate(new java.io.ByteArrayInputStream(
-                    pem.asText().getBytes(StandardCharsets.UTF_8))));
+                    pem.asString().getBytes(StandardCharsets.UTF_8))));
         }
         assertThat(verifier.verifyChain(real.get(0), real.subList(1, real.size()).toArray(new X509Certificate[0])))
                 .isTrue();
@@ -220,18 +220,18 @@ class SecurosysVerifierTest {
 
     @Test
     void theRealAttestationIsValidAndReportsItsKey() throws Exception {
-        var node = new com.fasterxml.jackson.databind.ObjectMapper().readTree(
+        var node = new tools.jackson.databind.ObjectMapper().readTree(
                 java.nio.file.Files.readString(java.nio.file.Path.of("src/test/resources/fixtures/securosys/request.json")));
         List<String> chain = new java.util.ArrayList<>();
-        node.get("attestationCertChain").forEach(n -> chain.add(n.asText()));
+        node.get("attestationCertChain").forEach(n -> chain.add(n.asString()));
         java.security.PublicKey csrKey;
-        try (var parser = new org.bouncycastle.openssl.PEMParser(new java.io.StringReader(node.get("csr").asText()))) {
+        try (var parser = new org.bouncycastle.openssl.PEMParser(new java.io.StringReader(node.get("csr").asString()))) {
             csrKey = new org.bouncycastle.pkcs.jcajce.JcaPKCS10CertificationRequest(
                     (org.bouncycastle.pkcs.PKCS10CertificationRequest) parser.readObject()).getPublicKey();
         }
 
         SecurosysVerifier.SecurosysAttestationResult r = verifier.verifySecurosysAttestation(
-                node.get("attestationData").asText(), node.get("attestationSignature").asText(), chain, csrKey);
+                node.get("attestationData").asString(), node.get("attestationSignature").asString(), chain, csrKey);
 
         assertThat(r.getErrors()).isEmpty();
         assertThat(r.isValid()).isTrue();

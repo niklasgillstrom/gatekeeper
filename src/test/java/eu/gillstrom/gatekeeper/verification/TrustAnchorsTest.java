@@ -3,8 +3,8 @@ package eu.gillstrom.gatekeeper.verification;
 import ch.qos.logback.classic.Level;
 import ch.qos.logback.classic.spi.ILoggingEvent;
 import ch.qos.logback.core.read.ListAppender;
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectMapper;
 import eu.gillstrom.gatekeeper.model.HsmVendor;
 import org.bouncycastle.asn1.ASN1Integer;
 import org.bouncycastle.asn1.ASN1ObjectIdentifier;
@@ -177,7 +177,7 @@ class TrustAnchorsTest {
 
         JsonNode fixture = fixture("/fixtures/yubico/request.json");
         List<String> realChain = texts(fixture.get("attestationCertChain"));
-        PublicKey realKey = csrKey(fixture.get("csr").asText());
+        PublicKey realKey = csrKey(fixture.get("csr").asString());
         YubicoVerifier.YubicoAttestationResult real = overridden.verifyYubicoAttestation(realChain, realKey);
         assertThat(real.isChainValid()).isFalse();
         assertThat(real.isValid()).isFalse();
@@ -221,8 +221,8 @@ class TrustAnchorsTest {
 
         JsonNode fixture = fixture("/fixtures/securosys/request.json");
         SecurosysVerifier.SecurosysAttestationResult real = overridden.verifySecurosysAttestation(
-                fixture.get("attestationData").asText(), fixture.get("attestationSignature").asText(),
-                texts(fixture.get("attestationCertChain")), csrKey(fixture.get("csr").asText()));
+                fixture.get("attestationData").asString(), fixture.get("attestationSignature").asString(),
+                texts(fixture.get("attestationCertChain")), csrKey(fixture.get("csr").asString()));
         assertThat(real.isChainValid()).isFalse();
         assertThat(real.isValid()).isFalse();
     }
@@ -613,7 +613,7 @@ class TrustAnchorsTest {
 
     static List<String> texts(JsonNode array) {
         List<String> out = new ArrayList<>();
-        array.forEach(n -> out.add(n.asText()));
+        array.forEach(n -> out.add(n.asString()));
         return out;
     }
 

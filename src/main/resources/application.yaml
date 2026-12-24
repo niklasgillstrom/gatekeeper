@@ -42,6 +42,14 @@ spring:
       max-request-size: 2MB
 
 gatekeeper:
+  # Countries this gatekeeper serves, as ISO 3166-1 alpha-2 codes in capitals,
+  # comma-separated. The country code is a segment of the path
+  # (/v1/attestation/{countryCode}/..., /v1/triangulation/{countryCode}/...)
+  # and decides the registry partition. A request for a code not named here is
+  # answered 400 (country_code_not_served) and registers nothing. The
+  # application does not start on an empty list or on anything that is not two
+  # capitals.
+  country-codes: ${GATEKEEPER_COUNTRY_CODES:SE}
   key-policy:
     # Keys a verification may find compliant, as RSA-<bits> or EC-<curve>
     # (comma-separated, case-insensitive). Any other key is NON-COMPLIANT

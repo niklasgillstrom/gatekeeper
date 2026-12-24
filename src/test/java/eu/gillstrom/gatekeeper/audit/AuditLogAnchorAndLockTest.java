@@ -1,8 +1,7 @@
 package eu.gillstrom.gatekeeper.audit;
 
-import com.fasterxml.jackson.databind.ObjectMapper;
-import com.fasterxml.jackson.databind.node.ObjectNode;
-import com.fasterxml.jackson.datatype.jsr310.JavaTimeModule;
+import tools.jackson.databind.ObjectMapper;
+import tools.jackson.databind.node.ObjectNode;
 import eu.gillstrom.gatekeeper.signing.EphemeralReceiptSigner;
 import eu.gillstrom.gatekeeper.timestamp.AuditTimestamping;
 import eu.gillstrom.gatekeeper.timestamp.TestTsa;
@@ -83,7 +82,7 @@ class AuditLogAnchorAndLockTest {
         byte[] imprint = MessageDigest.getInstance("SHA-256")
                 .digest(head.thisEntryHashHex().getBytes(StandardCharsets.UTF_8));
         String foreign = Base64.getEncoder().encodeToString(otherTsa.timestamp(imprint));
-        ObjectMapper mapper = new ObjectMapper().registerModule(new JavaTimeModule());
+        ObjectMapper mapper = new ObjectMapper();
         List<String> lines = new ArrayList<>(Files.readAllLines(anchorFile, StandardCharsets.UTF_8));
         ObjectNode node = (ObjectNode) mapper.readTree(lines.get(0));
         node.put("tokenBase64", foreign);
@@ -116,11 +115,11 @@ class AuditLogAnchorAndLockTest {
         new TimestampAnchorService(log, ts).anchorNow().orElseThrow();
         assertThat(log.verifyChainIntegrity()).isTrue();
         String original = Files.readString(anchorFile, StandardCharsets.UTF_8);
-        ObjectMapper mapper = new ObjectMapper().registerModule(new JavaTimeModule());
+        ObjectMapper mapper = new ObjectMapper();
 
         for (String stated : new String[] {"2020-01-01T00:00:00Z", null}) {
             ObjectNode node = (ObjectNode) mapper.readTree(original.lines().findFirst().orElseThrow());
-            assertThat(node.path("genTime").asText()).as("the token's time, as an ISO instant").endsWith("Z");
+            assertThat(node.path("genTime").asString()).as("the token's time, as an ISO instant").endsWith("Z");
             node.put("genTime", stated);
             Files.writeString(anchorFile, mapper.writeValueAsString(node) + "\n", StandardCharsets.UTF_8);
 

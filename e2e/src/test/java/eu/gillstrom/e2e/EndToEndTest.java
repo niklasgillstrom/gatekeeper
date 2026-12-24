@@ -194,6 +194,8 @@ class EndToEndTest {
         for (Fixture fixture : fixtures.values()) {
             System.out.println("[e2e] BankID userNonVisibleData (before base64) for " + fixture.vendor() + ": "
                     + fixture.bankIdBinding());
+            System.out.println("[e2e] BankID userVisibleData (before base64, three lines) for " + fixture.vendor()
+                    + ": " + fixture.bankIdVisibleText().replace("\n", "\\n"));
         }
     }
 
@@ -233,9 +235,12 @@ class EndToEndTest {
                     + "request, which cannot be produced locally. Supply -De2e.bankid." + vendor + ".signature=<file> "
                     + "-De2e.bankid." + vendor + ".ocsp=<file> -De2e.bankid.personalNumber=<signer's 12-digit "
                     + "personnummer>. The BankID sign order's userNonVisibleData must be base64 of the UTF-8 string '"
-                    + fixture.bankIdBinding() + "'. See README.md.");
+                    + fixture.bankIdBinding() + "', and its userVisibleData base64 of the three lines '"
+                    + fixture.bankIdVisibleText().replace("\n", "\\n") + "' (\\n is a line break). The signature "
+                    + "has to be made after hsm has started. See README.md.");
         }
 
+        awaitBankIdFiles(signatureFile, ocspFile);
         ObjectNode request = fixture.hsmCertificateRequest(compactFile(signatureFile), compactFile(ocspFile));
         Http.Response response = Http.postJson(hsm.uri("/api/v1/attestation/verifyAndIssue"), request, null);
         assertEquals(200, response.status(), response.body());
@@ -296,7 +301,8 @@ class EndToEndTest {
         Fixture fixture = fixtures.get(vendor);
 
         Http.Response verify = Http.postJson(
-                gatekeeper.uri("/v1/attestation/" + COUNTRY + "/verify"), fixture.gatekeeperVerifyRequest(), null);
+                gatekeeper.uri("/v1/attestation/" + COUNTRY + "/verify"),
+                fixture.gatekeeperVerifyRequest(Fixture.DIRECT_SWISH_NUMBER), null);
         assertEquals(200, verify.status(), verify.body());
         JsonNode receipt = verify.json();
         assertTrue(receipt.path("compliant").asBoolean(false),
@@ -314,8 +320,29 @@ class EndToEndTest {
         String verificationId = receipt.path("verificationId").asText();
         recordVerificationId(vendor, verificationId);
 
-        X509Certificate leaf = issuerCa.issue("direct-" + vendor, fixture.csrPem());
+        X509Certificate leaf = issuerCa.issue("direct-" + vendor, fixture.csrPem(),
+                Fixture.ORGANISATION_NUMBER, Fixture.DIRECT_SWISH_NUMBER);
         assertEquals(fixture.expectedFingerprint(), Pem.fingerprint(leaf.getPublicKey()));
+
+        // 1.9.0: a certificate that names another customer than the
+        // verification is not registered, and the verification stays open.
+        X509Certificate forAnother = issuerCa.issue("other-customer-" + vendor, fixture.csrPem(),
+                Fixture.ORGANISATION_NUMBER, "1239999999");
+        ObjectNode misnamed = Http.JSON.createObjectNode();
+        misnamed.put("verificationId", verificationId);
+        misnamed.put("confirmationNonce", receipt.path("confirmationNonce").asText());
+        misnamed.put("issued", true);
+        misnamed.put("signingCertificatePem", Pem.of(forAnother));
+        misnamed.put("timestamp", Instant.now().toString());
+        misnamed.put("swishNumber", Fixture.DIRECT_SWISH_NUMBER);
+        misnamed.put("organisationNumber", Fixture.ORGANISATION_NUMBER);
+        Http.Response refused = Http.postJson(
+                gatekeeper.uri("/v1/attestation/" + COUNTRY + "/confirm"), misnamed, null);
+        assertAll(
+                () -> assertEquals(409, refused.status(), refused.body()),
+                () -> assertEquals("ANOMALY_CUSTOMER_MISMATCH", refused.json().path("registryStatus").asText(),
+                        refused.body()),
+                () -> assertFalse(refused.json().path("loopClosed").asBoolean(true), refused.body()));
 
         ObjectNode confirmation = Http.JSON.createObjectNode();
         confirmation.put("verificationId", verificationId);
@@ -323,7 +350,7 @@ class EndToEndTest {
         confirmation.put("issued", true);
         confirmation.put("signingCertificatePem", Pem.of(leaf));
         confirmation.put("timestamp", Instant.now().toString());
-        confirmation.put("swishNumber", Fixture.SWISH_NUMBER);
+        confirmation.put("swishNumber", Fixture.DIRECT_SWISH_NUMBER);
         confirmation.put("organisationNumber", Fixture.ORGANISATION_NUMBER);
 
         Http.Response confirm = Http.postJson(
@@ -338,6 +365,15 @@ class EndToEndTest {
                 () -> assertEquals(fixture.expectedFingerprint(), closed.path("actualPublicKeyFingerprint").asText()));
 
         issued.put("direct-" + vendor, new Issued("direct-" + vendor, vendor, leaf, verificationId));
+
+        // 1.9.0: the key now has its certificate for this Swish number. A new
+        // verification for the same key and Swish number is refused before
+        // anything is written; a renewal takes a new key.
+        Http.Response again = Http.postJson(gatekeeper.uri("/v1/attestation/" + COUNTRY + "/verify"),
+                fixture.gatekeeperVerifyRequest(Fixture.DIRECT_SWISH_NUMBER), null);
+        assertAll(
+                () -> assertEquals(409, again.status(), again.body()),
+                () -> assertEquals("KEY_ALREADY_REGISTERED", again.json().path("reason").asText(), again.body()));
     }
 
     @Test
@@ -534,21 +570,24 @@ class EndToEndTest {
         assertNotNull(fixture, "No fixture for vendor " + vendor);
 
         // Steps 2-7 once more for the same attested key, with a certificate of
-        // its own, so that revoking it leaves the certificates of tests 4-11 alone.
-        Http.Response verify = Http.postJson(
-                gatekeeper.uri("/v1/attestation/" + COUNTRY + "/verify"), fixture.gatekeeperVerifyRequest(), null);
+        // its own, so that revoking it leaves the certificates of tests 4-11
+        // alone. It is issued for a Swish number of its own: a key has one
+        // certificate for a Swish number (gatekeeper 1.9.0).
+        Http.Response verify = Http.postJson(gatekeeper.uri("/v1/attestation/" + COUNTRY + "/verify"),
+                fixture.gatekeeperVerifyRequest(Fixture.REVOKED_SWISH_NUMBER), null);
         assertEquals(200, verify.status(), verify.body());
         JsonNode receipt = verify.json();
         assertTrue(receipt.path("compliant").asBoolean(false), receipt.toString());
         String verificationId = receipt.path("verificationId").asText();
-        X509Certificate leaf = issuerCa.issue("revoked-" + vendor, fixture.csrPem());
+        X509Certificate leaf = issuerCa.issue("revoked-" + vendor, fixture.csrPem(),
+                Fixture.ORGANISATION_NUMBER, Fixture.REVOKED_SWISH_NUMBER);
         ObjectNode confirmation = Http.JSON.createObjectNode();
         confirmation.put("verificationId", verificationId);
         confirmation.put("confirmationNonce", receipt.path("confirmationNonce").asText());
         confirmation.put("issued", true);
         confirmation.put("signingCertificatePem", Pem.of(leaf));
         confirmation.put("timestamp", Instant.now().toString());
-        confirmation.put("swishNumber", Fixture.SWISH_NUMBER);
+        confirmation.put("swishNumber", Fixture.REVOKED_SWISH_NUMBER);
         confirmation.put("organisationNumber", Fixture.ORGANISATION_NUMBER);
         Http.Response confirm = Http.postJson(
                 gatekeeper.uri("/v1/attestation/" + COUNTRY + "/confirm"), confirmation, null);
@@ -649,6 +688,45 @@ class EndToEndTest {
                         viaRailgate.body()));
     }
 
+    /**
+     * gatekeeper 1.9.0: a revocation can be lifted with a {@code REINSTATED}
+     * event, which puts back the status the entry was revoked from. The
+     * services run without mTLS here, so the caller is not asked for the
+     * supervisor's role; with mTLS only the supervisor may send the event.
+     */
+    @Test
+    @Order(15)
+    void aRevocationIsLiftedByAReinstatementAndOnlyOnce() throws Exception {
+        assertNotNull(revoked, "test 13 did not issue and revoke a certificate");
+        ObjectNode event = Http.JSON.createObjectNode();
+        event.put("eventType", "REINSTATED");
+        event.put("certSerial", revoked.serialHex());
+        event.put("issuerDn", revoked.issuerDn());
+
+        Http.Response withoutReason = Http.postJson(
+                gatekeeper.uri("/v1/attestation/" + COUNTRY + "/lifecycle"), event, null);
+        assertEquals(400, withoutReason.status(), withoutReason.body());
+
+        event.put("reason", "e2e: the revocation drill is over");
+        Http.Response response = Http.postJson(
+                gatekeeper.uri("/v1/attestation/" + COUNTRY + "/lifecycle"), event, null);
+        JsonNode change = response.json();
+        assertAll(
+                () -> assertEquals(200, response.status(), response.body()),
+                () -> assertTrue(change.path("applied").asBoolean(false), response.body()),
+                () -> assertEquals(revoked.verificationId(), change.path("verificationId").asText(), response.body()),
+                () -> assertEquals("REVOKED", change.path("previousStatus").asText(), response.body()),
+                () -> assertEquals("VERIFIED_AND_ISSUED", change.path("registryStatus").asText(), response.body()),
+                () -> assertTrue(change.path("auditEntryHashHex").asText("").matches("^[0-9a-f]{64}$"),
+                        response.body()));
+
+        Http.Response again = Http.postJson(
+                gatekeeper.uri("/v1/attestation/" + COUNTRY + "/lifecycle"), event, null);
+        assertAll(
+                () -> assertEquals(409, again.status(), again.body()),
+                () -> assertEquals("TRANSITION_NOT_ALLOWED", again.json().path("reason").asText(), again.body()));
+    }
+
     private synchronized String recordPayment(String certSerial, String issuerDn, String digestHex,
                                               String signatureBase64) throws IOException {
         String reference = UUID.randomUUID().toString() /* a UETR; railgate accepts at most 36 characters */;
@@ -705,6 +783,28 @@ class EndToEndTest {
         }
         Http.JSON.writerWithDefaultPrettyPrinter().writeValue(file.toFile(), root);
         return file;
+    }
+
+    /**
+     * Waits up to {@code -De2e.bankid.waitSeconds} (default 0) for the two
+     * BankID files to exist. hsm 1.9.0 refuses a signature made before it
+     * started, so the signature cannot be made before the run: with a wait,
+     * it is made while the services are up and the files written then.
+     */
+    private static void awaitBankIdFiles(String... files) throws InterruptedException {
+        String configured = E2eConfig.property("e2e.bankid.waitSeconds");
+        long waitSeconds = configured == null ? 0 : Long.parseLong(configured.trim());
+        long deadline = System.nanoTime() + waitSeconds * 1_000_000_000L;
+        boolean announced = false;
+        while (System.nanoTime() < deadline
+                && !java.util.Arrays.stream(files).allMatch(file -> Files.isRegularFile(Path.of(file)))) {
+            if (!announced) {
+                System.out.println("[e2e] waiting up to " + waitSeconds + " s for the BankID files; sign now and "
+                        + "write " + String.join(" and ", files));
+                announced = true;
+            }
+            Thread.sleep(1000);
+        }
     }
 
     private void recordVerificationId(String vendor, String verificationId) {

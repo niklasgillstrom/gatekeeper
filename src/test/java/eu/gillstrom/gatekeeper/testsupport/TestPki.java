@@ -69,10 +69,39 @@ public final class TestPki {
         return new JcaX509CertificateConverter().getCertificate(b.build(cs));
     }
 
+    /** The organisation number of the customer the tests verify keys for. */
+    public static final String CUSTOMER_ORGANISATION_NUMBER = "5569743098";
+    /** The Swish number of the customer the tests verify keys for. */
+    public static final String CUSTOMER_SWISH_NUMBER = "1231015932";
+
+    /**
+     * A certificate for the tests' customer, with the subject a Swish customer
+     * certificate has: {@code C=SE, O=<organisation number>, CN=<Swish number>}.
+     */
+    public static X509Certificate customerCertificate(
+            KeyPair subjectKp, X509Certificate issuerCert, PrivateKey issuerKey) throws Exception {
+        return customerCertificate(subjectKp, CUSTOMER_ORGANISATION_NUMBER, CUSTOMER_SWISH_NUMBER,
+                issuerCert, issuerKey);
+    }
+
+    /** As {@link #customerCertificate(KeyPair, X509Certificate, PrivateKey)}, for a customer of the caller's choice. */
+    public static X509Certificate customerCertificate(
+            KeyPair subjectKp, String organisationNumber, String swishNumber,
+            X509Certificate issuerCert, PrivateKey issuerKey) throws Exception {
+        return endEntity(subjectKp, new X500Name("C=SE,O=" + organisationNumber + ",CN=" + swishNumber),
+                issuerCert, issuerKey);
+    }
+
     public static X509Certificate endEntity(
             KeyPair subjectKp, String subjectCn,
             X509Certificate issuerCert, PrivateKey issuerKey) throws Exception {
-        X500Name subject = new X500Name("CN=" + subjectCn);
+        return endEntity(subjectKp, new X500Name("CN=" + subjectCn), issuerCert, issuerKey);
+    }
+
+    /** An end-entity certificate with the subject given. */
+    public static X509Certificate endEntity(
+            KeyPair subjectKp, X500Name subject,
+            X509Certificate issuerCert, PrivateKey issuerKey) throws Exception {
         long now = System.currentTimeMillis();
         Date notBefore = new Date(now - 60_000L);
         Date notAfter = new Date(now + 3600_000L);

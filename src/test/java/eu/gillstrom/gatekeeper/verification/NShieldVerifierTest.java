@@ -1,7 +1,7 @@
 package eu.gillstrom.gatekeeper.verification;
 
-import com.fasterxml.jackson.databind.ObjectMapper;
-import com.fasterxml.jackson.databind.node.ObjectNode;
+import tools.jackson.databind.ObjectMapper;
+import tools.jackson.databind.node.ObjectNode;
 import org.bouncycastle.asn1.ASN1Integer;
 import org.bouncycastle.asn1.ASN1Sequence;
 import org.junit.jupiter.api.BeforeAll;
@@ -90,8 +90,8 @@ class NShieldVerifierTest {
     private static ObjectNode reissued(ObjectNode bundle) {
         try {
             ObjectNode copy = bundle.deepCopy();
-            if (copy.get("warrant") != null && copy.get("warrant").isTextual()
-                    && copy.get("warrant").asText().equals(softcard().get("warrant").asText())) {
+            if (copy.get("warrant") != null && copy.get("warrant").isString()
+                    && copy.get("warrant").asString().equals(softcard().get("warrant").asString())) {
                 put(copy, "warrant", Ddds.warrant("KWARN-1", Ddds.cert(TEST_ROOT,
                         Ddds.moduleInfo("ModuleInformation", "8938-1075-88BB", realKlf2()))));
             }
@@ -123,7 +123,7 @@ class NShieldVerifierTest {
     }
 
     private static byte[] field(ObjectNode bundle, String name) {
-        return Base64.getUrlDecoder().decode(bundle.get(name).asText());
+        return Base64.getUrlDecoder().decode(bundle.get(name).asString());
     }
 
     private static void put(ObjectNode bundle, String name, byte[] value) {
@@ -449,7 +449,7 @@ class NShieldVerifierTest {
         assertThat(run(none, SOFTCARD_KEY).getErrors()).containsExactly(
                 "NSHIELD_WORLD_BINDING_INVALID: exactly one of CertKMaKMCbKNSO and CertKMaKMCaKFIPSbKNSO is required");
         ObjectNode both = softcard();
-        both.put("CertKMaKMCaKFIPSbKNSO", both.get("CertKMaKMCbKNSO").asText());
+        both.put("CertKMaKMCaKFIPSbKNSO", both.get("CertKMaKMCbKNSO").asString());
         assertThat(run(both, SOFTCARD_KEY).getErrors()).containsExactly(
                 "NSHIELD_WORLD_BINDING_INVALID: exactly one of CertKMaKMCbKNSO and CertKMaKMCaKFIPSbKNSO is required");
         ObjectNode sha256Hash = softcard();
@@ -474,7 +474,7 @@ class NShieldVerifierTest {
         assertThat(run(flip(softcard(), "pubkeydata", 20), SOFTCARD_KEY).getErrors()).containsExactly(
                 "NSHIELD_KEYGEN_INVALID: the key hash in kcmsg is not the hash of pubkeydata");
         ObjectNode swapped = softcard();
-        swapped.put("pubkeydata", recoverable().get("pubkeydata").asText());
+        swapped.put("pubkeydata", recoverable().get("pubkeydata").asString());
         assertThat(run(swapped, recoverableKey).getErrors()).containsExactly(
                 "NSHIELD_KEYGEN_INVALID: generation parameters 47 do not fit key type 1");
         ObjectNode kcsigMech = softcard();

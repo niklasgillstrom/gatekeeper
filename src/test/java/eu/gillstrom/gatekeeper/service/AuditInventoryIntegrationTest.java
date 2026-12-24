@@ -1,7 +1,7 @@
 package eu.gillstrom.gatekeeper.service;
 
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectMapper;
 import eu.gillstrom.gatekeeper.audit.AppendOnlyFileAuditLog;
 import eu.gillstrom.gatekeeper.audit.AuditEntry;
 import eu.gillstrom.gatekeeper.audit.MtlsPrincipalResolver;
@@ -136,7 +136,13 @@ class AuditInventoryIntegrationTest {
     }
 
     private VerificationRequest request() {
+        return request("1231015932");
+    }
+
+    private VerificationRequest request(String swishNumber) {
         VerificationRequest request = new VerificationRequest();
+        request.setCustomerOrganisationNumber("5569743098");
+        request.setCustomerSwishNumber(swishNumber);
         request.setPublicKey("-----BEGIN PUBLIC KEY-----\n"
                 + Base64.getMimeEncoder().encodeToString(keyKp.getPublic().getEncoded()) + "\n-----END PUBLIC KEY-----");
         request.setHsmVendor("YUBICO");
@@ -146,11 +152,14 @@ class AuditInventoryIntegrationTest {
     }
 
     /** Steps 2-7 for {@link #keyKp}: verify, issue a certificate under the test CA, confirm. */
-    private X509Certificate issue(VerificationService verification, String cn) throws Exception {
-        VerificationResponse receipt = verification.verify(request());
+    private X509Certificate issue(VerificationService verification, String swishNumber) throws Exception {
+        VerificationResponse receipt = verification.verify(request(swishNumber));
         assertThat(receipt.isCompliant()).isTrue();
-        X509Certificate certificate = TestPki.endEntity(keyKp, cn, issuerCa, issuerKp.getPrivate());
+        X509Certificate certificate = TestPki.customerCertificate(keyKp, "5569743098", swishNumber, issuerCa,
+                issuerKp.getPrivate());
         IssuanceConfirmation c = new IssuanceConfirmation();
+        c.setSwishNumber(swishNumber);
+        c.setOrganisationNumber("5569743098");
         c.setVerificationId(receipt.getVerificationId());
         c.setConfirmationNonce(receipt.getConfirmationNonce());
         c.setIssued(true);
@@ -313,15 +322,17 @@ class AuditInventoryIntegrationTest {
         }
         List<String> chain = new ArrayList<>();
         for (JsonNode pem : fixture.get("attestationCertChain")) {
-            chain.add(pem.asText());
+            chain.add(pem.asString());
         }
         VerificationRequest request = new VerificationRequest();
-        request.setPublicKey(fixture.get("csr").asText());
+        request.setCustomerOrganisationNumber("5569743098");
+        request.setCustomerSwishNumber("1231015932");
+        request.setPublicKey(fixture.get("csr").asString());
         request.setHsmVendor(vendor.toUpperCase());
         request.setAttestationCertChain(chain);
         if (fixture.has("attestationData")) {
-            request.setAttestationData(fixture.get("attestationData").asText());
-            request.setAttestationSignature(fixture.get("attestationSignature").asText());
+            request.setAttestationData(fixture.get("attestationData").asString());
+            request.setAttestationSignature(fixture.get("attestationSignature").asString());
         }
         request.setSupplierIdentifier("556000-0000");
         request.setSupplierName("Svensk TL");
@@ -335,7 +346,7 @@ class AuditInventoryIntegrationTest {
     void theWholeLifecycleOfOneKeyCarriesItsInventoryAndFormsOnePerKeyChain() throws Exception {
         stubYubico(true, "2.2.0", Boolean.TRUE);
         VerificationService verification = verification();
-        X509Certificate first = issue(verification, "LIFECYCLE-1");
+        X509Certificate first = issue(verification, "1231015932");
         AuditEntry confirm = last();
         String serial = first.getSerialNumber().toString(16);
         String issuer = first.getIssuerX500Principal().getName();
@@ -403,7 +414,8 @@ class AuditInventoryIntegrationTest {
         assertThat(denied.prevKeyEntryHashHex()).isEqualTo(refused.thisEntryHashHex());
 
         // A second certificate for the same key, decommissioned: same per-key chain.
-        X509Certificate second = issue(verification, "LIFECYCLE-2");
+        // It is for another Swish number: a key has one certificate for a number.
+        X509Certificate second = issue(verification, "1239999999");
         KeyStatusChangeResponse decommissionedResponse = lifecycle.changeStatus("SE",
                 event(KeyLifecycleRequest.DECOMMISSIONED, second));
         assertThat(decommissionedResponse.isApplied()).isTrue();
@@ -437,7 +449,7 @@ class AuditInventoryIntegrationTest {
     @Test
     void changingAnInventoryFieldOfALifecycleEntryBreaksTheChain() throws Exception {
         stubYubico(true, "2.2.0", null);
-        X509Certificate certificate = issue(verification(), "TAMPER");
+        X509Certificate certificate = issue(verification(), "1231015932");
         lifecycle.changeStatus("SE", event(KeyLifecycleRequest.REVOKED, certificate));
         assertThat(auditLog.verifyChainIntegrity()).isTrue();
 
@@ -478,7 +490,7 @@ class AuditInventoryIntegrationTest {
 
         // Another jurisdiction is not found either, even for an issued certificate.
         stubYubico(true, null, null);
-        X509Certificate issued = issue(verification(), "OTHER-JURISDICTION");
+        X509Certificate issued = issue(verification(), "1231015932");
         assertThat(lifecycle.changeStatus("NO", event(KeyLifecycleRequest.REVOKED, issued)).getReason())
                 .isEqualTo("CERT_NOT_FOUND");
         assertNoInventory(last());
@@ -488,7 +500,7 @@ class AuditInventoryIntegrationTest {
     @Test
     void aTriangulationReportCarriesNoInventory() throws Exception {
         stubYubico(true, null, null);
-        issue(verification(), "TRIANGULATED");
+        issue(verification(), "1231015932");
         TriangulationService triangulation = new TriangulationService(registry, auditLog,
                 new MtlsPrincipalResolver(), signer, keyDirectory, 10, 100000);
         String inquiryId = triangulation.createInquiry("SE").inquiryId();

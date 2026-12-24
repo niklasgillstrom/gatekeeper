@@ -1,7 +1,7 @@
 package eu.gillstrom.gatekeeper.verification;
 
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectMapper;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
@@ -69,7 +69,7 @@ class TrustAnchorOverrideWiringTest {
         assertThat(test.isValid()).isTrue();
 
         JsonNode fixture = TrustAnchorsTest.fixture("/fixtures/yubico/request.json");
-        PublicKey realKey = TrustAnchorsTest.csrKey(fixture.get("csr").asText());
+        PublicKey realKey = TrustAnchorsTest.csrKey(fixture.get("csr").asString());
         YubicoVerifier.YubicoAttestationResult real = bean.verifyYubicoAttestation(
                 TrustAnchorsTest.texts(fixture.get("attestationCertChain")), realKey);
         assertThat(real.isChainValid()).isFalse();
@@ -86,19 +86,19 @@ class TrustAnchorOverrideWiringTest {
         JsonNode vendors = new ObjectMapper().readTree(mvc.perform(get("/v1/attestation/supported-vendors"))
                 .andReturn().getResponse().getContentAsString());
         Map<String, JsonNode> byId = new HashMap<>();
-        vendors.forEach(v -> byId.put(v.get("vendorId").asText(), v));
+        vendors.forEach(v -> byId.put(v.get("vendorId").asString(), v));
 
         JsonNode yubico = byId.get("YUBICO").get("trustAnchors");
         assertThat(yubico).hasSize(1);
-        assertThat(yubico.get(0).get("anchor").asText()).isEqualTo("yubico");
-        assertThat(yubico.get(0).get("origin").asText()).isEqualTo("override");
+        assertThat(yubico.get(0).get("anchor").asString()).isEqualTo("yubico");
+        assertThat(yubico.get(0).get("origin").asString()).isEqualTo("override");
         // The override file's server path is not published on this unauthenticated endpoint.
         assertThat(yubico.get(0).has("path")).isFalse();
-        assertThat(yubico.get(0).get("sha256").get(0).asText()).isEqualTo(TrustAnchors.fingerprint(root.getEncoded()));
+        assertThat(yubico.get(0).get("sha256").get(0).asString()).isEqualTo(TrustAnchors.fingerprint(root.getEncoded()));
         assertThat(yubico.get(0).get("matchesPinned").asBoolean()).isFalse();
 
         JsonNode securosys = byId.get("SECUROSYS").get("trustAnchors").get(0);
-        assertThat(securosys.get("origin").asText()).isEqualTo("pinned");
+        assertThat(securosys.get("origin").asString()).isEqualTo("pinned");
         assertThat(securosys.hasNonNull("path")).isFalse();
         assertThat(securosys.get("matchesPinned").asBoolean()).isTrue();
     }

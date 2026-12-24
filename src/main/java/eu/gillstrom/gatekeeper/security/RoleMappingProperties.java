@@ -1,11 +1,13 @@
 package eu.gillstrom.gatekeeper.security;
 
+import jakarta.annotation.PostConstruct;
 import lombok.Data;
 import org.springframework.boot.context.properties.ConfigurationProperties;
 
 import java.util.ArrayList;
 import java.util.List;
 import java.util.regex.Pattern;
+import java.util.regex.PatternSyntaxException;
 
 /**
  * Role mappings from client-certificate principals to gatekeeper roles.
@@ -44,18 +46,26 @@ import java.util.regex.Pattern;
  *   security:
  *     roles:
  *       mappings:
- *         - cn-pattern: "^FI-supervisor-.*$"
+ *         - cn-pattern: "^EXACT-NAME-OF-THE-SUPERVISOR$"
  *           roles: [SUPERVISOR]
- *         - cn-pattern: "^GetSwish-FE-.*$"
+ *         - cn-pattern: "^EXACT-NAME-OF-THE-ISSUER$"
  *           roles: [FE]
  *       default-roles: []   # empty = deny by default if no match
  * }</pre>
  *
- * <p>Production deployments are expected to override {@code mappings} per
- * the NCA's own naming conventions for issued client certificates. The
- * {@code application-nca.yaml} profile contains an example mapping that
- * works against the conventions used in the case study; an actual
- * deployment overrides this with the NCA's real CN policy.</p>
+ * <p>A pattern names one party exactly. The role is decided by the name
+ * alone: the first mapping that matches wins and the certificate's issuer is
+ * not part of the decision, so a pattern that matches a prefix or a class of
+ * names gives the role to every holder of such a name under the trusted
+ * client CAs. The patterns of {@code application-nca.yaml} are placeholders
+ * that match no real certificate; a deployment sets its own
+ * ({@code DEPLOYMENT.md}).</p>
+ *
+ * <p>Every pattern is compiled when the application starts
+ * ({@link #compilePatterns()}), and one that is not a regular expression
+ * stops the start. Until 1.8.0 a pattern was compiled when the first request
+ * reached it, so a mistake in the configuration showed as a failed request
+ * in production instead of a failed start.</p>
  *
  * <p>Legal basis: granular access control for NCA staff vs financial-
  * entity clients is implied by DORA Article 50 (administrative powers
@@ -74,6 +84,25 @@ public class RoleMappingProperties {
 
     /** Roles assigned when no mapping matches. Empty = deny by default. */
     private List<String> defaultRoles = new ArrayList<>();
+
+    /**
+     * Compile every pattern once the properties are bound, and refuse to
+     * start on one that is not a regular expression.
+     *
+     * @throws IllegalStateException naming the mapping and what is wrong with it
+     */
+    @PostConstruct
+    public void compilePatterns() {
+        for (int i = 0; i < mappings.size(); i++) {
+            try {
+                mappings.get(i).compile();
+            } catch (PatternSyntaxException e) {
+                throw new IllegalStateException("gatekeeper.security.roles.mappings[" + i + "].cn-pattern is not "
+                        + "a regular expression: " + e.getDescription() + ". Refusing to start: the mapping "
+                        + "decides who gets a role.", e);
+            }
+        }
+    }
 
     /**
      * Resolve the set of roles that apply to a given client principal
@@ -105,10 +134,15 @@ public class RoleMappingProperties {
             if (cnPattern == null || cnPattern.isBlank()) {
                 return false;
             }
-            if (compiled == null) {
+            compile();
+            return compiled.matcher(principal).matches();
+        }
+
+        /** Compile the pattern unless that is done or there is none. */
+        void compile() {
+            if (compiled == null && cnPattern != null && !cnPattern.isBlank()) {
                 compiled = Pattern.compile(cnPattern);
             }
-            return compiled.matcher(principal).matches();
         }
     }
 }

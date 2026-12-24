@@ -1,7 +1,7 @@
 package eu.gillstrom.gatekeeper.verification;
 
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectMapper;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
@@ -57,7 +57,7 @@ class TrustAnchorDefaultWiringTest {
         JsonNode fixture = TrustAnchorsTest.fixture("/fixtures/yubico/request.json");
         assertThat(context.getBean(YubicoVerifier.class).verifyYubicoAttestation(
                 TrustAnchorsTest.texts(fixture.get("attestationCertChain")),
-                TrustAnchorsTest.csrKey(fixture.get("csr").asText())).isValid()).isTrue();
+                TrustAnchorsTest.csrKey(fixture.get("csr").asString())).isValid()).isTrue();
     }
 
     @Test
@@ -71,17 +71,17 @@ class TrustAnchorDefaultWiringTest {
         for (JsonNode v : vendors) {
             List<String> keys = new ArrayList<>();
             for (JsonNode a : v.get("trustAnchors")) {
-                String key = a.get("anchor").asText();
+                String key = a.get("anchor").asString();
                 keys.add(key);
-                assertThat(a.get("origin").asText()).as(key).isEqualTo("pinned");
+                assertThat(a.get("origin").asString()).as(key).isEqualTo("pinned");
                 assertThat(a.hasNonNull("path")).as(key).isFalse();
                 assertThat(a.get("matchesPinned").asBoolean()).as(key).isTrue();
                 List<String> sha256 = new ArrayList<>();
-                a.get("sha256").forEach(s -> sha256.add(s.asText()));
+                a.get("sha256").forEach(s -> sha256.add(s.asString()));
                 assertThat(sha256).as(key).isEqualTo(pinned.active(key).sha256());
-                assertThat(a.get("sha256Of").asText()).as(key).isEqualTo(pinned.active(key).sha256Of());
+                assertThat(a.get("sha256Of").asString()).as(key).isEqualTo(pinned.active(key).sha256Of());
             }
-            anchorsByVendor.put(v.get("vendorId").asText(), keys);
+            anchorsByVendor.put(v.get("vendorId").asString(), keys);
         }
         assertThat(anchorsByVendor).containsExactly(
                 Map.entry("SECUROSYS", List.of("securosys")),

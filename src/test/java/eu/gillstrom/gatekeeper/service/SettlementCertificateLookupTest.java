@@ -54,7 +54,7 @@ class SettlementCertificateLookupTest {
         issuerKp = TestPki.newRsaKeyPair(2048);
         issuerCa = TestPki.selfSignedCa(issuerKp, "TEST-ISSUER-CA");
         leafKp = TestPki.newRsaKeyPair(2048);
-        leaf = TestPki.endEntity(leafKp, "TEST-SIGNING-CERT", issuerCa, issuerKp.getPrivate());
+        leaf = TestPki.customerCertificate(leafKp, issuerCa, issuerKp.getPrivate());
 
         Path bundle = tempDir.resolve("issuer-ca-bundle.pem");
         Files.writeString(bundle, TestPki.toPem(issuerCa), StandardCharsets.UTF_8);
@@ -86,13 +86,19 @@ class SettlementCertificateLookupTest {
                 false);
     }
 
+    /** The customer the verifications are for; a confirmation must name the same one. */
+    private static final ApprovalRegistry.Parties PARTIES =
+            new ApprovalRegistry.Parties("5569743098", "1231015932", "556000-0000", null, "Svensk TL");
+
     private void registerCompliantVerification(ApprovalRegistry registry) {
         registry.register("VID-SETTLE", "nonce-settle", true, Fingerprints.ofPublicKey(leafKp.getPublic()),
-                "556000-0000", "Svensk TL", "SECUROSYS", "Primus HSM", "SE");
+                PARTIES, "SECUROSYS", "Primus HSM", "SE", null);
     }
 
     private IssuanceConfirmation issuanceOf(X509Certificate certificate) throws Exception {
         IssuanceConfirmation confirmation = new IssuanceConfirmation();
+        confirmation.setSwishNumber("1231015932");
+        confirmation.setOrganisationNumber("5569743098");
         confirmation.setVerificationId("VID-SETTLE");
         confirmation.setConfirmationNonce("nonce-settle");
         confirmation.setIssued(true);
@@ -228,7 +234,7 @@ class SettlementCertificateLookupTest {
     void confirmationThatDidNotVerifyStoresNoCertificate() throws Exception {
         InMemoryApprovalRegistry registry = new InMemoryApprovalRegistry();
         registry.register("VID-SETTLE", "nonce-settle", true, "fp-of-a-different-key",
-                "556000-0000", "Svensk TL", "SECUROSYS", "Primus HSM", "SE");
+                PARTIES, "SECUROSYS", "Primus HSM", "SE", null);
 
         IssuanceConfirmationResponse confirmed =
                 verificationService(registry).confirmIssuance(issuanceOf(leaf), "SE");

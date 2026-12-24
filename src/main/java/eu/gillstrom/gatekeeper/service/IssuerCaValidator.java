@@ -69,6 +69,22 @@ public class IssuerCaValidator {
     private final Set<TrustAnchor> trustAnchors;
     private final List<X509Certificate> bundleIntermediates;
 
+    /**
+     * Logged at WARN when the bundled chain is in use (1.9.0). Until 1.8.0 it
+     * was used without a word when no path was set, in every profile, though
+     * the file itself says that it is to be replaced. The bundled file holds
+     * Getswish's own branch of the Swish hierarchy only. A customer
+     * certificate in production use, read on 24 December 2026, was issued
+     * under a bank's branch (its own customer CA and root, under Swish Root
+     * CA v2) and did not validate against the bundled file.
+     */
+    static final String BUNDLED_CHAIN_WARNING = "IssuerCaValidator: "
+            + "gatekeeper.confirmation.issuer-ca-bundle-path is not set, so the bundled demonstration chain "
+            + "decides which issued certificates a confirmation may carry. It holds Getswish's own branch of "
+            + "the Swish hierarchy only: a customer certificate issued under a bank's branch does not validate "
+            + "against it, and its confirmation is refused. Set the path to a PEM file with the issuers the "
+            + "supervisor accepts.";
+
     public IssuerCaValidator(
             @Value("${gatekeeper.confirmation.issuer-ca-bundle-path:}") String bundlePath) {
         Set<TrustAnchor> anchors = new HashSet<>();
@@ -103,6 +119,9 @@ public class IssuerCaValidator {
             } else {
                 log.info("IssuerCaValidator loaded {} issuer CA trust anchor(s) and {} intermediate(s).",
                         anchors.size(), intermediates.size());
+                if (!configured) {
+                    log.warn(BUNDLED_CHAIN_WARNING);
+                }
             }
         } catch (Exception e) {
             log.error("Failed to load issuer CA bundle — all Step 7 confirmations will be rejected.", e);
@@ -182,8 +201,11 @@ public class IssuerCaValidator {
             CertPathBuilder.getInstance("PKIX").build(params);
             return true;
         } catch (Exception e) {
+            // The subject is the submitter's own text: a self-signed
+            // certificate is enough to choose it.
             log.warn("Step 7 issuer-CA validation failed for subject '{}': {}",
-                    cert.getSubjectX500Principal().getName(), e.getMessage());
+                    eu.gillstrom.gatekeeper.util.LogText.of(cert.getSubjectX500Principal().getName()),
+                    eu.gillstrom.gatekeeper.util.LogText.of(e.getMessage()));
             return false;
         }
     }

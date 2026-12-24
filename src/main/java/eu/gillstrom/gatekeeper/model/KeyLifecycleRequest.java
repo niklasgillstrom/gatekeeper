@@ -25,6 +25,9 @@ import lombok.NoArgsConstructor;
  *       {@code reason}, optionally {@code successorVerificationId}.</li>
  *   <li>{@code REVOKED}, {@code DECOMMISSIONED} — {@code certSerial},
  *       {@code issuerDn}, {@code reason}.</li>
+ *   <li>{@code REINSTATED} (1.9.0) — {@code certSerial}, {@code issuerDn},
+ *       {@code reason}. Lifts a revocation; accepted from the supervisor
+ *       only.</li>
  * </ul>
  *
  * <p>{@code certSerial} and {@code issuerDn} are read as in
@@ -44,13 +47,15 @@ public class KeyLifecycleRequest {
     public static final String ROTATED = "ROTATED";
     public static final String REVOKED = "REVOKED";
     public static final String DECOMMISSIONED = "DECOMMISSIONED";
+    /** Lifts a revocation (1.9.0). The supervisor only. */
+    public static final String REINSTATED = "REINSTATED";
 
     /** Maximum length of the free-text {@code reason}. */
     public static final int MAX_REASON_LENGTH = 1024;
 
     @NotBlank
-    @Pattern(regexp = "^(SIGNED|ROTATED|REVOKED|DECOMMISSIONED)$",
-             message = "eventType must be one of SIGNED, ROTATED, REVOKED, DECOMMISSIONED")
+    @Pattern(regexp = "^(SIGNED|ROTATED|REVOKED|DECOMMISSIONED|REINSTATED)$",
+             message = "eventType must be one of SIGNED, ROTATED, REVOKED, DECOMMISSIONED, REINSTATED")
     private String eventType;
 
     @NotBlank
@@ -64,6 +69,8 @@ public class KeyLifecycleRequest {
     /** {@code SIGNED} only: hex digest the key signed. */
     @Size(max = SignatureVerificationRequest.MAX_DIGEST_HEX_LENGTH,
           message = "digestHex exceeds the maximum accepted length")
+    @Pattern(regexp = SignatureVerificationRequest.DIGEST_HEX_PATTERN,
+             message = SignatureVerificationRequest.DIGEST_HEX_MESSAGE)
     private String digestHex;
 
     /** {@code SIGNED} only: Base64 signature over {@code digestHex}. */
@@ -75,7 +82,10 @@ public class KeyLifecycleRequest {
     @Size(max = 128, message = "successorVerificationId exceeds the maximum accepted length")
     private String successorVerificationId;
 
-    /** Required for {@code ROTATED}, {@code REVOKED} and {@code DECOMMISSIONED}; free text. */
+    /**
+     * Required for {@code ROTATED}, {@code REVOKED}, {@code DECOMMISSIONED}
+     * and {@code REINSTATED}; free text.
+     */
     @Size(max = MAX_REASON_LENGTH, message = "reason exceeds the maximum accepted length")
     private String reason;
 
@@ -88,7 +98,7 @@ public class KeyLifecycleRequest {
 
     /** A status-changing event says why. */
     @JsonIgnore
-    @AssertTrue(message = "ROTATED, REVOKED and DECOMMISSIONED require a reason")
+    @AssertTrue(message = "ROTATED, REVOKED, DECOMMISSIONED and REINSTATED require a reason")
     public boolean isReasonGivenForStatusChange() {
         return eventType == null || SIGNED.equals(eventType) || !isBlank(reason);
     }

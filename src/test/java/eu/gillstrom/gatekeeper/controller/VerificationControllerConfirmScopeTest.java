@@ -1,7 +1,6 @@
 package eu.gillstrom.gatekeeper.controller;
 
-import com.fasterxml.jackson.databind.ObjectMapper;
-import com.fasterxml.jackson.datatype.jsr310.JavaTimeModule;
+import tools.jackson.databind.ObjectMapper;
 import eu.gillstrom.gatekeeper.model.IssuanceConfirmation;
 import eu.gillstrom.gatekeeper.model.IssuanceConfirmationResponse;
 import eu.gillstrom.gatekeeper.model.IssuanceConfirmationResponse.RegistryStatus;
@@ -52,7 +51,6 @@ class VerificationControllerConfirmScopeTest {
                 .standaloneSetup(new VerificationController(verificationService, approvalRegistry))
                 .build();
         json = new ObjectMapper();
-        json.registerModule(new JavaTimeModule());
     }
 
     @Test
@@ -147,11 +145,35 @@ class VerificationControllerConfirmScopeTest {
                 .andExpect(jsonPath("$.signature").value("c2ln"));
     }
 
+    /** A confirmation that names another customer than its verification: 409, as the other refusal that changes nothing. */
+    @Test
+    void aCustomerMismatchIs409WithTheSignedBody() throws Exception {
+        when(verificationService.confirmIssuance(any(), any())).thenReturn(IssuanceConfirmationResponse.builder()
+                .verificationId("v-6")
+                .loopClosed(false)
+                .registryStatus(RegistryStatus.ANOMALY_CUSTOMER_MISMATCH)
+                .processedTimestamp(Instant.now().toString())
+                .anomalies(List.of("ANOMALY: another customer"))
+                .signature("c2ln")
+                .build());
+
+        mockMvc.perform(post("/v1/attestation/SE/confirm")
+                        .contentType("application/json")
+                        .content(json.writeValueAsString(confirmation("v-6"))))
+                .andExpect(status().isConflict())
+                .andExpect(jsonPath("$.registryStatus").value("ANOMALY_CUSTOMER_MISMATCH"))
+                .andExpect(jsonPath("$.loopClosed").value(false))
+                .andExpect(jsonPath("$.signature").value("c2ln"));
+    }
+
     private static IssuanceConfirmation confirmation(String verificationId) {
         IssuanceConfirmation confirmation = new IssuanceConfirmation();
+        confirmation.setSwishNumber("1231015932");
+        confirmation.setOrganisationNumber("5569743098");
         confirmation.setVerificationId(verificationId);
         confirmation.setConfirmationNonce("nonce");
         confirmation.setIssued(false);
+        confirmation.setNonIssuanceReason("the request was withdrawn");
         confirmation.setTimestamp(Instant.now().toString());
         return confirmation;
     }

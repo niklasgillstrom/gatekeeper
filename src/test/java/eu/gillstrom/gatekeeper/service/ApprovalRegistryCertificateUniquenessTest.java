@@ -110,6 +110,24 @@ class ApprovalRegistryCertificateUniquenessTest {
         assertThat(holderOf(reopen(implementation, replayed), "b2").getVerificationId()).isEqualTo("SECOND");
     }
 
+    @ParameterizedTest
+    @ValueSource(strings = {"memory", "file"})
+    void theSameSerialNumberFromAnotherIssuerIsAnotherCertificate(String implementation) throws Exception {
+        ApprovalRegistry registry = open(implementation);
+        issued(registry, "FIRST", "a1");
+        awaiting(registry, "SECOND", true);
+        String otherIssuer = "CN=Swish Customer CA2 v1 for Swish,O=Getswish AB,C=SE";
+
+        // A serial number is unique for one issuer only.
+        assertThat(confirm(registry, "SECOND", certificate("a1", otherIssuer)).getStatus())
+                .isEqualTo(RegistryStatus.VERIFIED_AND_ISSUED);
+
+        ApprovalRegistry replayed = reopen(implementation, registry);
+        assertThat(holderOf(replayed, "a1").getVerificationId()).isEqualTo("FIRST");
+        assertThat(replayed.findByIssuedCertificate(new BigInteger("a1", 16), new X500Principal(otherIssuer))
+                .orElseThrow().getVerificationId()).isEqualTo("SECOND");
+    }
+
     @Test
     void aRefusedConfirmationIsNotJournalled() throws Exception {
         ApprovalRegistry registry = open("file");

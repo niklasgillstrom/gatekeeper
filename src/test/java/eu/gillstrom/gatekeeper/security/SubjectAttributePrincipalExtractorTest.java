@@ -77,7 +77,7 @@ class SubjectAttributePrincipalExtractorTest {
     @DisplayName("The removed principal-regex property fails start-up instead of being ignored")
     void legacyRegexPropertyFailsStartup() {
         assertThatThrownBy(() -> new SecurityConfig().mtlsFilterChain(
-                null, new RoleMappingProperties(), "CN", "SERIALNUMBER=(.*?)(?:,|$)"))
+                null, new RoleMappingProperties(), "CN", "SERIALNUMBER=(.*?)(?:,|$)", null))
                 .isInstanceOf(IllegalStateException.class)
                 .hasMessageContaining("principal-attribute");
     }

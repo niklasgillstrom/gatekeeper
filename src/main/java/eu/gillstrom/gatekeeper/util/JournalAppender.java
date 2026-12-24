@@ -3,12 +3,18 @@ package eu.gillstrom.gatekeeper.util;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.io.BufferedInputStream;
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.io.InputStream;
 import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
+import java.nio.charset.CharacterCodingException;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.nio.file.OpenOption;
 import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
 
 /**
@@ -105,6 +111,81 @@ public final class JournalAppender {
                 write(channel, size, new byte[] {'\n'});
             }
             return unterminated;
+        }
+    }
+
+    /** Receives the lines of the file in order; see {@link #forEachLine}. */
+    @FunctionalInterface
+    public interface LineReader {
+        /**
+         * @param number the line's number, from 1
+         * @param line the line without its newline
+         * @param whole whether a newline follows it; {@code false} only for
+         *     what an append left when the process stopped in the middle of it
+         */
+        void line(int number, String line, boolean whole) throws IOException;
+    }
+
+    /**
+     * Reads the file line by line.
+     *
+     * <p>A whole line has to be valid UTF-8. What follows the last newline
+     * does not: an append can be cut off inside a character. Until 1.8.0 the
+     * loaders decoded the file as a whole and could not start on such a
+     * remainder, although every line before it was intact.</p>
+     *
+     * @throws IOException when the file cannot be read, a whole line is not
+     *     UTF-8, or {@code reader} throws
+     */
+    public void forEachLine(LineReader reader) throws IOException {
+        try (InputStream in = new BufferedInputStream(Files.newInputStream(file))) {
+            ByteArrayOutputStream line = new ByteArrayOutputStream();
+            int number = 1;
+            for (int b = in.read(); b != -1; b = in.read()) {
+                if (b == '\n') {
+                    reader.line(number, decoded(line.toByteArray(), number), true);
+                    line.reset();
+                    number++;
+                } else {
+                    line.write(b);
+                }
+            }
+            if (line.size() > 0) {
+                reader.line(number, line.toString(StandardCharsets.UTF_8), false);
+            }
+        }
+    }
+
+    private String decoded(byte[] line, int number) throws IOException {
+        try {
+            return StandardCharsets.UTF_8.newDecoder().decode(ByteBuffer.wrap(line)).toString();
+        } catch (CharacterCodingException e) {
+            throw new IOException(file.toAbsolutePath() + ": line " + number + " is not UTF-8", e);
+        }
+    }
+
+    /**
+     * Replaces the whole file with {@code content}, for a loader that drops an
+     * append that was cut off.
+     *
+     * <p>The new file is written beside the old one, readable by its owner
+     * only, and forced to the device before it takes the old one's name.
+     * Until 1.8.0 it was created with the process's default permissions, and
+     * so was readable by other accounts for as long as it took to write it,
+     * and it was renamed without being forced, so a power failure could leave
+     * an empty file in the place of the log.</p>
+     */
+    public void replaceWith(String content) throws IOException {
+        Path target = file.toAbsolutePath();
+        Path replacement = Files.createTempFile(target.getParent(), target.getFileName() + ".", ".recover");
+        try {
+            try (FileChannel channel = opener.open(replacement, StandardOpenOption.WRITE)) {
+                write(channel, 0, content.getBytes(StandardCharsets.UTF_8));
+            }
+            // In the same directory, so always possible; it replaces the old file.
+            Files.move(replacement, target, StandardCopyOption.ATOMIC_MOVE);
+        } finally {
+            Files.deleteIfExists(replacement);
         }
     }
 

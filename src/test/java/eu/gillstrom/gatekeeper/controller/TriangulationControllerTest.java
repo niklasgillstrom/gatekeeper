@@ -1,6 +1,6 @@
 package eu.gillstrom.gatekeeper.controller;
 
-import com.fasterxml.jackson.databind.ObjectMapper;
+import tools.jackson.databind.ObjectMapper;
 import eu.gillstrom.gatekeeper.audit.AppendOnlyFileAuditLog;
 import eu.gillstrom.gatekeeper.audit.MtlsPrincipalResolver;
 import eu.gillstrom.gatekeeper.service.GatekeeperKeyDirectory;
@@ -51,7 +51,7 @@ class TriangulationControllerTest {
                 .andExpect(jsonPath("$.countryCode").value("SE"))
                 .andExpect(jsonPath("$.createdAt").isNotEmpty())
                 .andReturn().getResponse().getContentAsString();
-        return json.readTree(body).get("inquiryId").asText();
+        return json.readTree(body).get("inquiryId").asString();
     }
 
     private ResultActions postJson(String path, Object body) throws Exception {

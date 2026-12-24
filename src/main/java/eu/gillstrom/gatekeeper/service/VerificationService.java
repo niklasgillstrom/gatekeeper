@@ -1,6 +1,7 @@
 package eu.gillstrom.gatekeeper.service;
 
 import eu.gillstrom.gatekeeper.util.Fingerprints;
+import eu.gillstrom.gatekeeper.util.LogText;
 
 import org.bouncycastle.openssl.PEMParser;
 import org.slf4j.Logger;
@@ -150,7 +151,34 @@ public class VerificationService {
      * @return Binary compliance determination with DORA article mapping
      */
     public VerificationResponse verify(VerificationRequest request) {
+        requireKeyWithoutCertificate(request);
         return verifyInternal(request, "VERIFY");
+    }
+
+    /**
+     * Refuse a verification of a key that already has its certificate for the
+     * Swish number named (1.9.0), before anything is written: no registry
+     * entry, no receipt, no audit entry. A key has one certificate for a
+     * Swish number, and a renewal takes a new key. Until 1.8.0 the same key
+     * and number could be verified and confirmed again without limit.
+     *
+     * <p>A request whose key cannot be read, or that names no Swish number,
+     * is let through: verification refuses it with a signed receipt.</p>
+     *
+     * @throws KeyAlreadyRegisteredException answered 409 by the controller
+     */
+    void requireKeyWithoutCertificate(VerificationRequest request) {
+        String fingerprint;
+        try {
+            fingerprint = fingerprint(parsePublicKey(request.getPublicKey()));
+        } catch (Exception e) {
+            return;
+        }
+        if (approvalRegistry.findCertificateHolder(fingerprint, request.getCustomerSwishNumber()).isPresent()) {
+            log.warn("Verification refused: the key {} already has a certificate for the Swish number named. "
+                    + "Nothing was registered.", fingerprint);
+            throw new KeyAlreadyRegisteredException();
+        }
     }
 
     /**
@@ -162,6 +190,15 @@ public class VerificationService {
         List<String> errors = new ArrayList<>();
         List<String> warnings = new ArrayList<>();
         Instant timestamp = Instant.now();
+
+        // A key is approved for a customer. The controller refuses a request
+        // that names none (bean validation, 400). This is the same rule for a
+        // request that reaches the service another way: nothing is approved.
+        String customerMissing = missingCustomer(request);
+        if (customerMissing != null) {
+            errors.add(customerMissing);
+            return buildNonCompliantResponse(errors, warnings, timestamp, request, operationLabel);
+        }
 
         // Parse public key
         PublicKey publicKey;
@@ -258,7 +295,12 @@ public class VerificationService {
                 publicKeyMatch = result.isPublicKeyMatch();
                 attestationChainValid = result.isChainValid();
                 attestationSignatureValid = result.isChainValid();
-                generatedOnDevice = "generated".equals(result.getKeyOrigin());
+                // As for Securosys above: the origin counts only from a chain
+                // that validated. Until 1.8.0 a receipt with compliant=false
+                // could still state generatedOnDevice=true for an attestation
+                // certificate nobody had vouched for.
+                generatedOnDevice = result.isChainValid()
+                        && "generated".equals(result.getKeyOrigin());
                 exportable = result.isKeyExportable();
                 hsmModel = "YubiHSM 2";
                 hsmSerial = result.getDeviceSerial();
@@ -524,6 +566,12 @@ public class VerificationService {
         int compliantCount = 0;
         int nonCompliantCount = 0;
 
+        // As for a single verification, and for the whole batch before any of
+        // it is verified: nothing of a refused batch is registered.
+        for (VerificationRequest request : requests) {
+            requireKeyWithoutCertificate(request);
+        }
+
         for (VerificationRequest request : requests) {
             // Each batch element gets its own audit-log entry tagged
             // BATCH_VERIFY so supervisors can distinguish batch
@@ -758,7 +806,9 @@ public class VerificationService {
      *
      * <p>Inventory fields (audit entry v2) are copied from the signed
      * receipt, so the entry states exactly what the receipt states: the
-     * attested key's fingerprint whenever the submitted key parsed, and the
+     * attested key's fingerprint whenever the vendor's verifier ran (a
+     * request refused before that, for naming no customer, an unreadable key
+     * or an unknown vendor, gets a receipt without one), and the
      * HSM vendor and serial only when the receipt reports them, i.e. when the
      * verification was compliant. {@code hsmFirmwareVersion} and
      * {@code hsmFipsApprovedMode} ({@code "true"}, {@code "false"} or
@@ -842,6 +892,100 @@ public class VerificationService {
     }
 
     /**
+     * The error for a verification request that does not name the customer
+     * the key is for, or {@code null} when it names one. Until 1.8.0 both
+     * fields were optional, and a key could be registered as approved with
+     * no customer for the supervisor to compare with the banks' registers.
+     */
+    static String missingCustomer(VerificationRequest r) {
+        if (blank(r.getCustomerOrganisationNumber())) {
+            return "CUSTOMER_REQUIRED: customerOrganisationNumber is missing. A key is verified for a customer.";
+        }
+        if (blank(r.getCustomerSwishNumber())) {
+            return "CUSTOMER_REQUIRED: customerSwishNumber is missing. A key is verified for a customer.";
+        }
+        return null;
+    }
+
+    /**
+     * Why a confirmation is not about the customer of the verification it
+     * refers to, or {@code null} when it is. The Swish number must be the
+     * same; the organisation number must be the same number, where "16"
+     * followed by ten digits is the ten-digit number, as in hsm. A
+     * verification that names no customer — one registered before 1.9.0 by
+     * a client that sent none — matches no confirmation: it has to be made
+     * again. The text names the field and never the numbers: an organisation
+     * number can be a personal identity number.
+     */
+    static String customerMismatch(IssuanceConfirmation confirmation, ApprovalRegistry.RegistryEntry entry) {
+        if (blank(entry.getCustomerOrganisationNumber()) || blank(entry.getCustomerSwishNumber())) {
+            return "the verification names no customer and has to be made again";
+        }
+        if (!sameOrganisationNumber(confirmation.getOrganisationNumber(), entry.getCustomerOrganisationNumber())) {
+            return "organisationNumber is not the customerOrganisationNumber of the verification";
+        }
+        if (!entry.getCustomerSwishNumber().equals(confirmation.getSwishNumber())) {
+            return "swishNumber is not the customerSwishNumber of the verification";
+        }
+        return null;
+    }
+
+    /**
+     * Why a certificate is not issued for the customer of the verification it
+     * is confirmed for, or {@code null} when it is (1.9.0). The subject of a
+     * Swish customer certificate names the customer: the organisation number
+     * as its one organisation attribute (O) and the Swish number as its one
+     * common name (CN), as in {@code C=SE, O=5569743098, CN=1231015932} (read
+     * from a certificate in production use on 24 December 2026). Until 1.8.0
+     * the gatekeeper compared the certificate's key and chain and never whom
+     * it was issued for, so a certificate for one customer could be stored
+     * under a verification that names another.
+     *
+     * <p>The organisation number is compared as in {@link #customerMismatch},
+     * after a hyphen has been removed. A subject without the attribute, with
+     * more than one, or with a multi-valued one names no single customer and
+     * is a mismatch. The text names the attribute and never the numbers.</p>
+     */
+    static String certificateSubjectMismatch(java.security.cert.X509Certificate certificate,
+                                             ApprovalRegistry.RegistryEntry entry) {
+        org.bouncycastle.asn1.x500.X500Name subject = org.bouncycastle.asn1.x500.X500Name.getInstance(
+                certificate.getSubjectX500Principal().getEncoded());
+        if (!hasOnly(subject, org.bouncycastle.asn1.x500.style.BCStyle.O, organisation ->
+                sameOrganisationNumber(organisation.replace("-", ""), entry.getCustomerOrganisationNumber()))) {
+            return "the organisation (O) in the certificate's subject is not the "
+                    + "customerOrganisationNumber of the verification";
+        }
+        if (!hasOnly(subject, org.bouncycastle.asn1.x500.style.BCStyle.CN, commonName ->
+                commonName.equals(entry.getCustomerSwishNumber()))) {
+            return "the common name (CN) in the certificate's subject is not the "
+                    + "customerSwishNumber of the verification";
+        }
+        return null;
+    }
+
+    /** Whether {@code name} has exactly one attribute of {@code type}, single-valued, with a value {@code accepted}. */
+    private static boolean hasOnly(org.bouncycastle.asn1.x500.X500Name name,
+                                   org.bouncycastle.asn1.ASN1ObjectIdentifier type,
+                                   java.util.function.Predicate<String> accepted) {
+        org.bouncycastle.asn1.x500.RDN[] rdns = name.getRDNs(type);
+        return rdns.length == 1 && !rdns[0].isMultiValued() && accepted.test(
+                org.bouncycastle.asn1.x500.style.IETFUtils.valueToString(rdns[0].getFirst().getValue()));
+    }
+
+    /** Whether two organisation numbers are the same ("16" + ten digits is the same number). */
+    static boolean sameOrganisationNumber(String a, String b) {
+        return a != null && b != null && tenDigits(a).equals(tenDigits(b));
+    }
+
+    private static String tenDigits(String number) {
+        return number.length() == 12 && number.startsWith("16") ? number.substring(2) : number;
+    }
+
+    private static boolean blank(String s) {
+        return s == null || s.isBlank();
+    }
+
+    /**
      * Base64 SHA-256 of the canonical request bytes: the {@code requestDigestBase64}
      * of the request's audit entry. Recomputing it from a registry entry's
      * {@code submission} shows that the stored evidence is what was verified.
@@ -876,7 +1020,7 @@ public class VerificationService {
         StringBuilder sb = new StringBuilder(128);
         sb.append("v1|confirm|")
           .append(safeNull(c.getVerificationId())).append('|')
-          .append(c.isIssued()).append('|')
+          .append(c.wasIssued()).append('|')
           .append(safeNull(c.getSigningCertificatePem()));
         return sb.toString().getBytes(StandardCharsets.UTF_8);
     }
@@ -915,6 +1059,8 @@ public class VerificationService {
      * - Public key in certificate does not match approved attestation
      * - Issuance confirmed without a signing certificate
      * - Confirmation for unknown verification ID
+     * - Confirmation that names another customer than the verification
+     *   (1.9.0; refused, nothing changed)
      *
      * <p>Two bindings gate the lookup before any of that runs. The
      * {@code countryCode} from the request path must match the registry
@@ -948,7 +1094,8 @@ public class VerificationService {
             log.warn("Confirm rejected for verificationId={}: calling principal '{}' is not the "
                     + "principal that performed the verification. Reported as unknown "
                     + "verificationId so the entry's existence is not disclosed.",
-                    confirmation.getVerificationId(), principalResolver.currentPrincipal());
+                    LogText.of(confirmation.getVerificationId()),
+                    LogText.of(principalResolver.currentPrincipal()));
             entryOpt = Optional.empty();
         }
 
@@ -971,6 +1118,27 @@ public class VerificationService {
 
         ApprovalRegistry.RegistryEntry entry = entryOpt.get();
         String expectedFingerprint = entry.getPublicKeyFingerprint();
+
+        // The confirmation is about the customer the key was verified for.
+        // One that names another organisation number or Swish number is
+        // refused before the certificate is looked at and before the registry
+        // is called: nothing is changed and the nonce stays unspent, so a
+        // verification that names its customer can still be confirmed with
+        // its own numbers. An entry's customer does not change after
+        // registration, so the comparison needs no lock. Until 1.8.0 the two
+        // fields of the confirmation were accepted and never read.
+        String customerMismatch = customerMismatch(confirmation, entry);
+        if (customerMismatch != null) {
+            log.warn("Confirm refused for verificationId={}: {}",
+                    LogText.of(confirmation.getVerificationId()), customerMismatch);
+            anomalies.add("ANOMALY: The confirmation is not about the customer of verification "
+                    + confirmation.getVerificationId() + ": " + customerMismatch
+                    + ". Nothing was changed.");
+            return refusedConfirmation(confirmation,
+                    IssuanceConfirmationResponse.RegistryStatus.ANOMALY_CUSTOMER_MISMATCH,
+                    processedTimestamp, anomalies, expectedFingerprint, null);
+        }
+
         String actualFingerprint = null;
         boolean publicKeyMatch = false;
 
@@ -979,13 +1147,13 @@ public class VerificationService {
         // recorded on the CONFIRM audit entry whether or not its key matched.
         ApprovalRegistry.IssuedCertificate validatedCertificate = null;
 
-        if (confirmation.isIssued()
+        if (confirmation.wasIssued()
                 && (confirmation.getSigningCertificatePem() == null
                         || confirmation.getSigningCertificatePem().isBlank())) {
             anomalies.add("ANOMALY: Issuance confirmed without a signing certificate. The public "
                     + "key of the issued certificate cannot be compared with the attestation "
                     + "evidence approved in verification " + confirmation.getVerificationId());
-        } else if (confirmation.isIssued()) {
+        } else if (confirmation.wasIssued()) {
             // Extract public key from the submitted certificate and compare
             try {
                 List<java.security.cert.X509Certificate> submittedChain =
@@ -1003,6 +1171,22 @@ public class VerificationService {
                             + "gatekeeper.confirmation.issuer-ca-bundle-path trust anchors).");
                 } else {
                     validatedCertificate = ApprovalRegistry.IssuedCertificate.of(submittedCert);
+                    // The certificate itself names the customer it was issued
+                    // for. One issued for another organisation number or
+                    // Swish number is refused as a confirmation that names
+                    // another customer is: nothing is changed, the nonce stays
+                    // unspent, and the certificate is not stored.
+                    String subjectMismatch = certificateSubjectMismatch(submittedCert, entry);
+                    if (subjectMismatch != null) {
+                        log.warn("Confirm refused for verificationId={}: {}",
+                                LogText.of(confirmation.getVerificationId()), subjectMismatch);
+                        anomalies.add("ANOMALY: The submitted signing certificate is not issued for the "
+                                + "customer of verification " + confirmation.getVerificationId() + ": "
+                                + subjectMismatch + ". Nothing was changed.");
+                        return refusedConfirmation(confirmation,
+                                IssuanceConfirmationResponse.RegistryStatus.ANOMALY_CUSTOMER_MISMATCH,
+                                processedTimestamp, anomalies, expectedFingerprint, validatedCertificate);
+                    }
                     PublicKey certPublicKey = submittedCert.getPublicKey();
                     actualFingerprint = fingerprint(certPublicKey);
                     // Constant-time comparison. The values are public
@@ -1031,7 +1215,7 @@ public class VerificationService {
             }
         }
 
-        if (confirmation.isIssued() && !entry.isCompliant()) {
+        if (confirmation.wasIssued() && !entry.isCompliant()) {
             anomalies.add("CRITICAL ANOMALY: Certificate issued despite NON-COMPLIANT "
                     + "attestation verification. This constitutes active circumvention "
                     + "of the supervisory mechanism.");
@@ -1045,10 +1229,12 @@ public class VerificationService {
             approvalRegistry.confirm(
                     confirmation.getVerificationId(),
                     confirmation.getConfirmationNonce(),
-                    confirmation.isIssued(),
+                    confirmation.wasIssued(),
                     actualFingerprint,
                     publicKeyMatch,
-                    issuedCertificate);
+                    issuedCertificate,
+                    new ApprovalRegistry.IssuerStatement(confirmation.getTimestamp(),
+                            confirmation.getNonIssuanceReason()));
         } catch (ApprovalRegistry.NonceMismatchException e) {
             anomalies.add("ANOMALY: Confirmation nonce does not match the nonce bound to "
                     + "verificationId at verify time. Possible Step-7 replay attempt.");
@@ -1061,9 +1247,11 @@ public class VerificationService {
             // Nothing was changed. The other entry is named in the log only,
             // because it may belong to another client.
             log.warn("Confirm refused: {}", e.getMessage());
-            anomalies.add("ANOMALY: The submitted signing certificate is already registered under "
-                    + "another verification. An issued certificate is recorded on one registry "
-                    + "entry only, and a key-lifecycle event on that entry stays in force.");
+            anomalies.add("ANOMALY: The submitted signing certificate, or another certificate for the "
+                    + "same key and Swish number, is already registered under another verification. "
+                    + "An issued certificate is recorded on one registry entry only, a key has one "
+                    + "certificate for a Swish number, and a key-lifecycle event on that entry stays "
+                    + "in force.");
             return refusedConfirmation(confirmation,
                     IssuanceConfirmationResponse.RegistryStatus.ANOMALY_CERTIFICATE_ALREADY_REGISTERED,
                     processedTimestamp, anomalies, expectedFingerprint, validatedCertificate);
@@ -1071,13 +1259,13 @@ public class VerificationService {
 
         // Determine final status
         IssuanceConfirmationResponse.RegistryStatus finalStatus;
-        if (entry.isCompliant() && confirmation.isIssued() && publicKeyMatch) {
+        if (entry.isCompliant() && confirmation.wasIssued() && publicKeyMatch) {
             finalStatus = IssuanceConfirmationResponse.RegistryStatus.VERIFIED_AND_ISSUED;
-        } else if (entry.isCompliant() && confirmation.isIssued() && !publicKeyMatch) {
+        } else if (entry.isCompliant() && confirmation.wasIssued() && !publicKeyMatch) {
             finalStatus = IssuanceConfirmationResponse.RegistryStatus.ANOMALY_PUBLIC_KEY_MISMATCH;
-        } else if (entry.isCompliant() && !confirmation.isIssued()) {
+        } else if (entry.isCompliant() && !confirmation.wasIssued()) {
             finalStatus = IssuanceConfirmationResponse.RegistryStatus.VERIFIED_NOT_ISSUED;
-        } else if (!entry.isCompliant() && confirmation.isIssued()) {
+        } else if (!entry.isCompliant() && confirmation.wasIssued()) {
             finalStatus = IssuanceConfirmationResponse.RegistryStatus.ANOMALY_ISSUED_DESPITE_REJECTION;
         } else {
             finalStatus = IssuanceConfirmationResponse.RegistryStatus.REJECTED_NOT_ISSUED;
@@ -1086,7 +1274,7 @@ public class VerificationService {
         IssuanceConfirmationResponse resp = IssuanceConfirmationResponse.builder()
                 .verificationId(confirmation.getVerificationId())
                 .loopClosed(anomalies.isEmpty())
-                .publicKeyMatch(confirmation.isIssued() ? publicKeyMatch : null)
+                .publicKeyMatch(confirmation.wasIssued() ? publicKeyMatch : null)
                 .expectedPublicKeyFingerprint(expectedFingerprint)
                 .actualPublicKeyFingerprint(actualFingerprint)
                 .registryStatus(finalStatus)

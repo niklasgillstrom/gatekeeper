@@ -1,6 +1,7 @@
 package eu.gillstrom.gatekeeper.service;
 
 import eu.gillstrom.gatekeeper.audit.AuditAppendRequest;
+import eu.gillstrom.gatekeeper.util.LogText;
 import eu.gillstrom.gatekeeper.audit.AuditEntry;
 import eu.gillstrom.gatekeeper.audit.AuditLog;
 import eu.gillstrom.gatekeeper.audit.MtlsPrincipalResolver;
@@ -81,6 +82,18 @@ import java.util.Optional;
  *       moved, the certificate no longer settles: {@code POST /api/v1/verify}
  *       answers {@code CERT_SUPERSEDED}, {@code CERT_REVOKED} or
  *       {@code CERT_DECOMMISSIONED}.</li>
+ *   <li>{@code REINSTATED} (1.9.0) — lifts a revocation: returns a
+ *       {@code REVOKED} entry to the status it was revoked from
+ *       ({@link ApprovalRegistry#reinstate}), so that its certificate is
+ *       answered as before the revocation. Refused from every other status
+ *       (409 {@code TRANSITION_NOT_ALLOWED}), requires a reason like the
+ *       other changes, and is audited under its own operation label. With
+ *       mTLS enabled only a caller with the {@code SUPERVISOR} role may send
+ *       it; any other is answered 403 {@code SUPERVISOR_REQUIRED}, audited,
+ *       before the certificate is looked up. Until 1.8.0 a revocation could
+ *       not be undone by anyone, and the client that verified a key may
+ *       revoke its certificate: one stolen client certificate could revoke
+ *       every certificate that client had verified, for good.</li>
  * </ul>
  *
  * <h2>Who may change an entry</h2>
@@ -106,6 +119,8 @@ public class KeyLifecycleService {
     public static final String REASON_TRANSITION_NOT_ALLOWED = "TRANSITION_NOT_ALLOWED";
     public static final String REASON_SUCCESSOR_NOT_FOUND = "SUCCESSOR_NOT_FOUND";
     public static final String REASON_MALFORMED_INPUT = "MALFORMED_INPUT";
+    /** A {@code REINSTATED} event from a caller without the {@code SUPERVISOR} role. */
+    public static final String REASON_SUPERVISOR_REQUIRED = "SUPERVISOR_REQUIRED";
 
     private final SignatureVerificationService signatureVerificationService;
     private final ApprovalRegistry approvalRegistry;
@@ -161,8 +176,21 @@ public class KeyLifecycleService {
      */
     public KeyStatusChangeResponse changeStatus(String countryCode, KeyLifecycleRequest request) {
         String eventType = request.getEventType();
-        RegistryStatus target = targetStatus(eventType);
+        boolean reinstatement = KeyLifecycleRequest.REINSTATED.equals(eventType);
+        RegistryStatus target = reinstatement ? null : targetStatus(eventType);
         String processedAt = Instant.now().toString();
+
+        // Only the supervisor lifts a revocation. Refused before the
+        // certificate is looked up, so the answer says nothing about it.
+        if (reinstatement && mtlsEnabled && !callerIsSupervisor()) {
+            log.warn("REINSTATED refused: calling principal '{}' does not hold the SUPERVISOR role.",
+                    LogText.of(principalResolver.currentPrincipal()));
+            return audited(countryCode, request, null, KeyStatusChangeResponse.builder()
+                    .eventType(eventType)
+                    .reason(REASON_SUPERVISOR_REQUIRED)
+                    .processedAt(processedAt)
+                    .build());
+        }
 
         BigInteger serial;
         X500Principal issuer;
@@ -204,8 +232,9 @@ public class KeyLifecycleService {
             }
         }
 
-        ApprovalRegistry.StatusChange change = approvalRegistry.changeStatus(
-                entry.getVerificationId(), target, request.getReason(), successor);
+        ApprovalRegistry.StatusChange change = reinstatement
+                ? approvalRegistry.reinstate(entry.getVerificationId(), request.getReason())
+                : approvalRegistry.changeStatus(entry.getVerificationId(), target, request.getReason(), successor);
         KeyStatusChangeResponse.KeyStatusChangeResponseBuilder response = KeyStatusChangeResponse.builder()
                 .eventType(eventType)
                 .verificationId(entry.getVerificationId())
@@ -241,7 +270,8 @@ public class KeyLifecycleService {
                 bound.getBytes(StandardCharsets.UTF_8), current.getBytes(StandardCharsets.UTF_8));
         if (!same) {
             log.warn("Lifecycle event refused for verificationId={}: calling principal '{}' did not perform "
-                    + "the verification. Reported as CERT_NOT_FOUND.", entry.getVerificationId(), current);
+                    + "the verification. Reported as CERT_NOT_FOUND.", entry.getVerificationId(),
+                    LogText.of(current));
         }
         return same;
     }

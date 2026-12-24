@@ -1,6 +1,7 @@
 package eu.gillstrom.gatekeeper.model;
 
 import jakarta.validation.constraints.NotBlank;
+import jakarta.validation.constraints.Pattern;
 import jakarta.validation.constraints.Size;
 import lombok.AllArgsConstructor;
 import lombok.Builder;
@@ -73,6 +74,12 @@ public class SignatureVerificationRequest {
      */
     public static final int MAX_DIGEST_HEX_LENGTH = 256;
 
+    /** A SHA-512 digest in hexadecimal: 64 bytes, 128 characters, nothing else. */
+    public static final String DIGEST_HEX_PATTERN = "^[0-9a-fA-F]{128}$";
+
+    /** What a {@code digestHex} of another form is answered with. */
+    public static final String DIGEST_HEX_MESSAGE = "digestHex must be 128 hexadecimal characters (SHA-512)";
+
     /** Base64 signature, sized for RSA-8192 with margin. */
     public static final int MAX_SIGNATURE_B64_LENGTH = 4096;
 
@@ -87,8 +94,17 @@ public class SignatureVerificationRequest {
     @Size(max = 512, message = "issuerDn exceeds the maximum accepted length")
     private String issuerDn;
 
+    /**
+     * The SHA-512 digest of the payment message, as {@value #DIGEST_HEX_PATTERN}
+     * says. Required in that form since 1.9.0, as railgate has required of
+     * what it sends; until 1.8.0 any hexadecimal string of up to
+     * {@value #MAX_DIGEST_HEX_LENGTH} characters was verified, so a signature
+     * over a shorter digest than the one the design rests on was answered
+     * like any other.
+     */
     @NotBlank
     @Size(max = MAX_DIGEST_HEX_LENGTH, message = "digestHex exceeds the maximum accepted length")
+    @Pattern(regexp = DIGEST_HEX_PATTERN, message = DIGEST_HEX_MESSAGE)
     private String digestHex;
 
     @NotBlank

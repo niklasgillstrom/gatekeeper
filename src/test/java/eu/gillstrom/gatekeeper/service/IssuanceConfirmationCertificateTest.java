@@ -48,7 +48,7 @@ class IssuanceConfirmationCertificateTest {
         intermediate = TestPki.subordinateCa(
                 intermediateKp, "TEST-ISSUER-INTERMEDIATE", root, rootKp.getPrivate());
         leafKp = TestPki.newRsaKeyPair(2048);
-        leaf = TestPki.endEntity(leafKp, "TEST-SIGNING-CERT", intermediate, intermediateKp.getPrivate());
+        leaf = TestPki.customerCertificate(leafKp, intermediate, intermediateKp.getPrivate());
 
         Path bundle = tempDir.resolve("issuer-ca-bundle.pem");
         Files.writeString(bundle, TestPki.toPem(root), StandardCharsets.UTF_8);
@@ -59,7 +59,7 @@ class IssuanceConfirmationCertificateTest {
 
         registry = new InMemoryApprovalRegistry();
         registry.register("VID-7", "nonce-7", true, Fingerprints.ofPublicKey(leafKp.getPublic()),
-                "556000-0000", "Svensk TL", "SECUROSYS", "Primus HSM", "SE");
+                PARTIES, "SECUROSYS", "Primus HSM", "SE", null);
 
         service = new VerificationService(
                 mock(SecurosysVerifier.class),
@@ -80,8 +80,14 @@ class IssuanceConfirmationCertificateTest {
                 false);
     }
 
+    /** The customer the verifications are for; a confirmation must name the same one. */
+    private static final ApprovalRegistry.Parties PARTIES =
+            new ApprovalRegistry.Parties("5569743098", "1231015932", "556000-0000", null, "Svensk TL");
+
     private static IssuanceConfirmation issuance(String signingCertificatePem) {
         IssuanceConfirmation confirmation = new IssuanceConfirmation();
+        confirmation.setSwishNumber("1231015932");
+        confirmation.setOrganisationNumber("5569743098");
         confirmation.setVerificationId("VID-7");
         confirmation.setConfirmationNonce("nonce-7");
         confirmation.setIssued(true);
@@ -211,7 +217,7 @@ class IssuanceConfirmationCertificateTest {
     @Test
     void issuanceAfterARejectedVerificationIsACriticalAnomaly() throws Exception {
         registry.register("VID-REJ", "nonce-rej", false, Fingerprints.ofPublicKey(leafKp.getPublic()),
-                "556000-0000", "Svensk TL", null, null, "SE");
+                PARTIES, null, null, "SE", null);
         IssuanceConfirmation issued = issuance(TestPki.toPem(leaf) + TestPki.toPem(intermediate));
         issued.setVerificationId("VID-REJ");
         issued.setConfirmationNonce("nonce-rej");
@@ -226,7 +232,7 @@ class IssuanceConfirmationCertificateTest {
 
     @Test
     void aRejectedVerificationThatIsNotIssuedStaysRejected() {
-        registry.register("VID-REJ2", "nonce-rej2", false, "fp", "556000-0000", "Svensk TL", null, null, "SE");
+        registry.register("VID-REJ2", "nonce-rej2", false, "fp", PARTIES, null, null, "SE", null);
         IssuanceConfirmation notIssued = issuance(null);
         notIssued.setVerificationId("VID-REJ2");
         notIssued.setConfirmationNonce("nonce-rej2");

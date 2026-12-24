@@ -1,5 +1,6 @@
 package eu.gillstrom.gatekeeper.verification;
 
+import eu.gillstrom.gatekeeper.util.LogText;
 import org.bouncycastle.asn1.*;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -234,7 +235,9 @@ public class YubicoVerifier implements HsmAttestationVerifier {
                     && result.getErrors().isEmpty());
 
         } catch (Exception e) {
-            log.warn("Yubico attestation verification threw: {}", e.getMessage(), e);
+            // One line and no stack trace: the exception comes from the caller's own input,
+            // and until 1.8.0 every malformed attestation wrote a trace of some forty lines.
+            log.warn("Yubico attestation verification threw: {}", LogText.of(e.getMessage()));
             result.addError("Verification error: " + e.getMessage());
         }
 

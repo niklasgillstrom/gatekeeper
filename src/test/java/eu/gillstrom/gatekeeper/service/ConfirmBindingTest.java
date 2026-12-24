@@ -114,14 +114,20 @@ class ConfirmBindingTest {
         return service;
     }
 
+    /** The customer the verifications are for; a confirmation must name the same one. */
+    private static final ApprovalRegistry.Parties PARTIES =
+            new ApprovalRegistry.Parties("5569743098", "1231015932", "556000-0000", null, "Svensk TL");
+
     private void registerSwedishEntry(String verificationId) {
         registry.register(verificationId, "nonce-" + verificationId, true, "fp",
-                "556000-0000", "Svensk TL", "SECUROSYS", "Primus HSM", "SE",
+                PARTIES, "SECUROSYS", "Primus HSM", "SE",
                 VERIFIER_PRINCIPAL);
     }
 
     private static IssuanceConfirmation nonIssuanceNotice(String verificationId) {
         IssuanceConfirmation confirmation = new IssuanceConfirmation();
+        confirmation.setSwishNumber("1231015932");
+        confirmation.setOrganisationNumber("5569743098");
         confirmation.setVerificationId(verificationId);
         confirmation.setConfirmationNonce("nonce-" + verificationId);
         confirmation.setIssued(false);
@@ -229,8 +235,8 @@ class ConfirmBindingTest {
      */
     @Test
     void entriesWithNoBoundPrincipalRemainConfirmable() {
-        registry.register("SE-7", "nonce-SE-7", true, "fp", "556000-0000", "Svensk TL",
-                "SECUROSYS", "Primus HSM", "SE");
+        registry.register("SE-7", "nonce-SE-7", true, "fp", PARTIES,
+                "SECUROSYS", "Primus HSM", "SE", null);
         when(principalResolver.currentPrincipal()).thenReturn(OTHER_PRINCIPAL);
         VerificationService service = serviceWithMtls(true);
 

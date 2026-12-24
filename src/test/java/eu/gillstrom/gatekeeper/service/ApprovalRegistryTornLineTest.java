@@ -26,7 +26,7 @@ import static org.assertj.core.api.Assertions.assertThat;
  *
  * <p>A process that stops in the middle of an append leaves a line without
  * its newline. Until 1.7.0 the next append continued on that line: the two
- * became one line that replay skipped as malformed, so the record the second
+ * became one line that replay, until 1.8.0, skipped as malformed, so the record the second
  * append had acknowledged was gone after the next start. Here the fragment is
  * written to the file directly, as the stopped process would have left it.</p>
  */
@@ -97,15 +97,15 @@ class ApprovalRegistryTornLineTest {
     }
 
     @Test
-    void aFragmentIsSkippedAtStartAndRemovedByTheNextWrite() throws Exception {
+    void aFragmentIsIgnoredAtStartAndRemovedByTheNextWrite() throws Exception {
         withAnIssuedCertificate();
         leaveAFragment();
 
         AppendOnlyFileApprovalRegistry restarted = start();
 
         assertThat(restarted.lookup("KEY").orElseThrow().getStatus()).isEqualTo(RegistryStatus.VERIFIED_AND_ISSUED);
-        assertThat(warnings()).anyMatch(w -> w.startsWith("Replay: malformed line skipped"))
-                .noneMatch(w -> w.contains("was not followed by a newline"));
+        assertThat(warnings()).containsExactly("Replay: line 3 of " + journal
+                + " is the remains of an append that did not complete and is ignored");
         assertThat(Files.readString(journal)).as("left as it was until something is written").endsWith(FRAGMENT);
 
         restarted.register("NEXT", "n2", true, "fp2", "5569743098", "Supplier AB", "SECUROSYS", "Primus HSM", "SE");
@@ -160,5 +160,25 @@ class ApprovalRegistryTornLineTest {
         start();
 
         assertThat(PosixFilePermissions.toString(Files.getPosixFilePermissions(journal))).isEqualTo("rw-r-----");
+    }
+
+    /** The supplier's name holds an "ö", which is two bytes; the append stopped between them. */
+    @Test
+    void anAppendCutOffInsideACharacterDoesNotStopTheStart() throws Exception {
+        withAnIssuedCertificate();
+        Files.write(journal, "{\"op\":\"REGISTER\",\"entry\":{\"supplierName\":\"Leverant".getBytes(StandardCharsets.UTF_8),
+                StandardOpenOption.APPEND);
+        Files.write(journal, new byte[] {(byte) 0xC3}, StandardOpenOption.APPEND);
+
+        assertThat(start().lookup("KEY").orElseThrow().getStatus()).isEqualTo(RegistryStatus.VERIFIED_AND_ISSUED);
+    }
+
+    @Test
+    void blankLinesAreNotRecords() throws Exception {
+        withAnIssuedCertificate();
+        Files.writeString(journal, "\n  \n \t", StandardCharsets.UTF_8, StandardOpenOption.APPEND);
+
+        assertThat(start().lookup("KEY")).isPresent();
+        assertThat(warnings()).isEmpty();
     }
 }

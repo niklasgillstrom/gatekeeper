@@ -1,5 +1,7 @@
 package eu.gillstrom.gatekeeper.timestamp;
 
+import com.sun.net.httpserver.HttpExchange;
+import com.sun.net.httpserver.HttpServer;
 import org.bouncycastle.asn1.cmp.PKIFreeText;
 import org.bouncycastle.asn1.cmp.PKIStatus;
 import org.bouncycastle.asn1.cmp.PKIStatusInfo;
@@ -7,29 +9,27 @@ import org.bouncycastle.asn1.tsp.TimeStampResp;
 import org.bouncycastle.tsp.TSPAlgorithms;
 import org.bouncycastle.tsp.TimeStampRequest;
 import org.bouncycastle.tsp.TimeStampRequestGenerator;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeAll;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
-import java.io.ByteArrayInputStream;
-import java.io.ByteArrayOutputStream;
 import java.io.IOException;
-import java.io.InputStream;
-import java.io.OutputStream;
-import java.net.HttpURLConnection;
-import java.net.ProtocolException;
-import java.net.URL;
+import java.net.InetSocketAddress;
+import java.net.http.HttpClient;
 import java.security.MessageDigest;
 import java.math.BigInteger;
 import java.nio.charset.StandardCharsets;
-import java.util.Arrays;
+import java.time.Duration;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.UnaryOperator;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
- * How {@link HttpTsaClient} uses its connection, observed through a connection
- * that never touches the network, and how it reads a {@code TimeStampResp}.
+ * What {@link HttpTsaClient} sends and accepts, against an HTTP server on the
+ * loopback interface, and how it reads a {@code TimeStampResp}.
  */
 class HttpTsaClientConnectionTest {
 
@@ -49,61 +49,32 @@ class HttpTsaClientConnectionTest {
         }
     }
 
-    /** Answers with {@code answer} applied to the request body it was sent. */
-    static final class FakeConnection extends HttpURLConnection {
-        final ByteArrayOutputStream sent = new ByteArrayOutputStream();
-        int status = 200;
-        UnaryOperator<byte[]> answer = body -> new byte[0];
-        boolean disconnected;
+    private HttpServer server;
+    private final AtomicReference<HttpExchange> seen = new AtomicReference<>();
+    private volatile int status = 200;
+    private volatile UnaryOperator<byte[]> answer = HttpTsaClientConnectionTest::respond;
 
-        FakeConnection(URL url) {
-            super(url);
-        }
-
-        @Override
-        public void connect() {
-        }
-
-        @Override
-        public boolean usingProxy() {
-            return false;
-        }
-
-        @Override
-        public void disconnect() {
-            disconnected = true;
-        }
-
-        @Override
-        public OutputStream getOutputStream() throws IOException {
-            if (!getDoOutput()) {
-                throw new ProtocolException("cannot write output after reading input / doOutput is false");
-            }
-            return sent;
-        }
-
-        @Override
-        public int getResponseCode() {
-            return status;
-        }
-
-        @Override
-        public InputStream getInputStream() {
-            return new ByteArrayInputStream(answer.apply(sent.toByteArray()));
-        }
-
-        int fixedLength() {
-            return fixedContentLength;
-        }
+    @BeforeEach
+    void startServer() throws IOException {
+        server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/", exchange -> {
+            seen.compareAndSet(null, exchange);
+            byte[] body = answer.apply(exchange.getRequestBody().readAllBytes());
+            exchange.getResponseHeaders().add("Location", "/elsewhere");
+            exchange.sendResponseHeaders(status, body.length);
+            exchange.getResponseBody().write(body);
+            exchange.close();
+        });
+        server.start();
     }
 
-    private FakeConnection connection;
+    @AfterEach
+    void stopServer() {
+        server.stop(0);
+    }
 
-    private HttpTsaClient client(UnaryOperator<FakeConnection> setUp) {
-        return new HttpTsaClient("https://tsa.test/tsr", null, 1000, 2000, url -> {
-            connection = setUp.apply(new FakeConnection(url));
-            return connection;
-        });
+    private HttpTsaClient client() {
+        return new HttpTsaClient("http://127.0.0.1:" + server.getAddress().getPort() + "/tsr", null, 1000, 20_000);
     }
 
     private static byte[] respond(byte[] request) {
@@ -115,47 +86,57 @@ class HttpTsaClientConnectionTest {
     }
 
     @Test
-    void oneUncachedFixedLengthPostWithoutRedirectsAndTheRfc3161MediaTypes() throws Exception {
-        byte[] token = client(c -> {
-            c.answer = HttpTsaClientConnectionTest::respond;
-            return c;
-        }).timestamp(IMPRINT);
+    void oneFixedLengthPostWithTheRfc3161MediaTypes() throws Exception {
+        assertThat(client().timestamp(IMPRINT)).isNotEmpty();
 
-        assertThat(token).isNotEmpty();
-        assertThat(connection.getConnectTimeout()).isEqualTo(1000);
-        assertThat(connection.getReadTimeout()).isEqualTo(2000);
-        assertThat(connection.getInstanceFollowRedirects()).isFalse();
-        assertThat(connection.getUseCaches()).isFalse();
-        assertThat(connection.getDoOutput()).isTrue();
-        assertThat(connection.getRequestMethod()).isEqualTo("POST");
-        assertThat(connection.getRequestProperty("Content-Type")).isEqualTo("application/timestamp-query");
-        assertThat(connection.getRequestProperty("Accept")).isEqualTo("application/timestamp-reply");
-        assertThat(connection.fixedLength()).isEqualTo(connection.sent.size()).isPositive();
-        assertThat(connection.disconnected).isTrue();
+        HttpExchange exchange = seen.get();
+        assertThat(exchange.getRequestMethod()).isEqualTo("POST");
+        assertThat(exchange.getRequestURI()).hasToString("/tsr");
+        assertThat(exchange.getProtocol()).isEqualTo("HTTP/1.1");
+        assertThat(exchange.getRequestHeaders().getFirst("Content-Type")).isEqualTo("application/timestamp-query");
+        assertThat(exchange.getRequestHeaders().getFirst("Accept")).isEqualTo("application/timestamp-reply");
+        assertThat(exchange.getRequestHeaders().getFirst("Content-Length")).as("not chunked").isNotNull();
     }
 
     @Test
-    void anotherStatusIsAnIoExceptionAndTheConnectionIsStillDisconnected() {
-        assertThatThrownBy(() -> client(c -> {
-            c.status = 503;
-            return c;
-        }).timestamp(IMPRINT)).isInstanceOf(IOException.class).hasMessageEndingWith("answered HTTP 503");
-        assertThat(connection.disconnected).isTrue();
+    void theClientIsHttp11FollowsNoRedirectAndHasTheConnectTimeout() {
+        HttpClient http = client().http();
+
+        assertThat(http.version()).isEqualTo(HttpClient.Version.HTTP_1_1);
+        assertThat(http.followRedirects()).isEqualTo(HttpClient.Redirect.NEVER);
+        assertThat(http.connectTimeout()).contains(Duration.ofMillis(1000));
+    }
+
+    @Test
+    void anotherStatusIsAnIoException() {
+        for (int other : new int[] {503, 307, 201}) {
+            status = other;
+            assertThatThrownBy(() -> client().timestamp(IMPRINT)).isInstanceOf(IOException.class)
+                    .hasMessageEndingWith("/tsr answered HTTP " + other);
+        }
     }
 
     @Test
     void aResponseOfExactlyTheLimitIsReadAndOneByteMoreIsRefused() {
-        byte[] atLimit = new byte[HttpTsaClient.MAX_RESPONSE_BYTES];
-        assertThatThrownBy(() -> client(c -> {
-            c.answer = body -> atLimit;
-            return c;
-        }).timestamp(IMPRINT)).isInstanceOf(IOException.class).hasMessageNotContaining("exceeds");
+        answer = body -> new byte[HttpTsaClient.MAX_RESPONSE_BYTES];
+        assertThatThrownBy(() -> client().timestamp(IMPRINT))
+                .isInstanceOf(IOException.class).hasMessageNotContaining("exceeds");
 
-        assertThatThrownBy(() -> client(c -> {
-            c.answer = body -> Arrays.copyOf(atLimit, atLimit.length + 1);
-            return c;
-        }).timestamp(IMPRINT)).isInstanceOf(IOException.class)
-                .hasMessage("TSA response exceeds " + HttpTsaClient.MAX_RESPONSE_BYTES + " bytes");
+        answer = body -> new byte[HttpTsaClient.MAX_RESPONSE_BYTES + 1];
+        assertThatThrownBy(() -> client().timestamp(IMPRINT)).isInstanceOf(IOException.class)
+                .hasMessage("the answer exceeds " + HttpTsaClient.MAX_RESPONSE_BYTES + " bytes");
+    }
+
+    @Test
+    void aUrlWithoutAHostOrWithAnotherSchemeIsRefusedAtStartUp() {
+        assertThatThrownBy(() -> new HttpTsaClient("https:tsa.test", null, 1, 1))
+                .isInstanceOf(IllegalArgumentException.class).hasMessage("TSA URL names no host: https:tsa.test");
+        assertThatThrownBy(() -> new HttpTsaClient("ftp://tsa.test", null, 1, 1))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessage("TSA URL must be http or https: ftp://tsa.test");
+        assertThatThrownBy(() -> new HttpTsaClient("https://tsa test", null, 1, 1))
+                .isInstanceOf(IllegalArgumentException.class);
+        new HttpTsaClient(" HTTP://tsa.test ", " ", 1, 1);
     }
 
     @Test

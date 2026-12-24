@@ -11,6 +11,7 @@ import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
 import org.springframework.web.server.ResponseStatusException;
+import eu.gillstrom.gatekeeper.security.revocation.ClientCertificateRevocation;
 import eu.gillstrom.gatekeeper.audit.AuditEntry;
 import eu.gillstrom.gatekeeper.audit.AuditLog;
 import eu.gillstrom.gatekeeper.service.GatekeeperKeyDirectory;
@@ -80,6 +81,8 @@ public class GatekeeperController {
     private final SigningKeyAttestation signingKeyAttestation;
     private final AuditTimestamping timestamping;
     private final TimestampAnchorService anchorService;
+    /** {@code null} when mTLS is off: there is then no client certificate to ask about. */
+    private final ClientCertificateRevocation clientCertificateRevocation;
 
     public GatekeeperController(GatekeeperKeyDirectory keyDirectory,
                                 AuditLog auditLog,
@@ -88,6 +91,18 @@ public class GatekeeperController {
         this(keyDirectory, auditLog, signer, mode, null, null, null);
     }
 
+    public GatekeeperController(GatekeeperKeyDirectory keyDirectory,
+                                AuditLog auditLog,
+                                ReceiptSigner signer,
+                                String mode,
+                                SigningKeyAttestation signingKeyAttestation,
+                                AuditTimestamping timestamping,
+                                TimestampAnchorService anchorService) {
+        this(keyDirectory, auditLog, signer, mode, signingKeyAttestation, timestamping, anchorService,
+                (ClientCertificateRevocation) null);
+    }
+
+    /** As wired by Spring: the revocation check exists only when mTLS is on. */
     @Autowired
     public GatekeeperController(GatekeeperKeyDirectory keyDirectory,
                                 AuditLog auditLog,
@@ -95,7 +110,22 @@ public class GatekeeperController {
                                 @Value("${gatekeeper.signing.mode:ephemeral}") String mode,
                                 SigningKeyAttestation signingKeyAttestation,
                                 AuditTimestamping timestamping,
-                                TimestampAnchorService anchorService) {
+                                TimestampAnchorService anchorService,
+                                org.springframework.beans.factory.ObjectProvider<ClientCertificateRevocation>
+                                        clientCertificateRevocation) {
+        this(keyDirectory, auditLog, signer, mode, signingKeyAttestation, timestamping, anchorService,
+                clientCertificateRevocation.getIfAvailable());
+    }
+
+    GatekeeperController(GatekeeperKeyDirectory keyDirectory,
+                         AuditLog auditLog,
+                         ReceiptSigner signer,
+                         String mode,
+                         SigningKeyAttestation signingKeyAttestation,
+                         AuditTimestamping timestamping,
+                         TimestampAnchorService anchorService,
+                         ClientCertificateRevocation clientCertificateRevocation) {
+        this.clientCertificateRevocation = clientCertificateRevocation;
         this.keyDirectory = keyDirectory;
         this.auditLog = auditLog;
         this.signer = signer;
@@ -289,7 +319,10 @@ public class GatekeeperController {
                 keyDirectory.activeFingerprintHex(), mode,
                 activeKeyAttested,
                 tsMode == AuditTimestamping.Mode.OFF ? null : tsMode.label(),
-                untimestamped, anchorSeq, anchorGenTime);
+                untimestamped, anchorSeq, anchorGenTime,
+                keyDirectory.activeCertificateValidity(java.time.Instant.now()).name(),
+                keyDirectory.activeCertificateNotAfter(),
+                clientCertificateRevocation == null ? null : clientCertificateRevocation.health());
         return ResponseEntity.ok(status);
     }
 }

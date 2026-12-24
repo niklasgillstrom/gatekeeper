@@ -10,8 +10,10 @@ import java.util.List;
  * EBA Independent Verification Request.
  *
  * Simplified request model for EBA's independent verification of HSM attestation.
- * Does not require BankID signature or organisational context — verifies purely
- * whether the cryptographic proof demonstrates DORA-compliant key protection.
+ * Does not require a BankID signature — verifies purely whether the
+ * cryptographic proof demonstrates DORA-compliant key protection. The customer
+ * the key is for is named in the request (required since 1.9.0) and recorded
+ * with the verdict; it takes no part in the cryptographic verification.
  *
  * Legal basis: DORA Articles 6(10), 9(3)(d), 9(4)(d)
  * EBA mandate: Regulation 1093/2010, Articles 17(6) and 29
@@ -106,18 +108,24 @@ public class VerificationRequest {
                        message = "attestation certificate exceeds the maximum accepted length") String>
             attestationCertChain;
 
-    // === Optional metadata for batch/audit purposes ===
+    // === Parties ===
 
-    // Parties. Not used in cryptographic verification; recorded in the
-    // registry and echoed in the signed receipt, so the supervisor can
-    // compare who holds the key with the banks' customer registers. A
-    // customer without a technical supplier has no supplier fields.
+    // Not used in cryptographic verification; recorded in the registry and
+    // echoed in the signed receipt, so the supervisor can compare who holds
+    // the key with the banks' customer registers. The customer is required:
+    // a key is approved for a customer, and the confirmation of the issued
+    // certificate must name the same one (VerificationService.confirmIssuance).
+    // Until 1.8.0 both customer fields could be left out, and the key was
+    // then registered as approved for nobody. A customer without a technical
+    // supplier has no supplier fields.
 
-    /** Organisation number of the customer the certificate is for (10 or 12 digits). */
+    /** Organisation number of the customer the certificate is for (10 or 12 digits). Required since 1.9.0. */
+    @NotBlank(message = "customerOrganisationNumber is required")
     @Pattern(regexp = "^\\d{10}(\\d{2})?$", message = "customerOrganisationNumber must be 10 or 12 digits")
     private String customerOrganisationNumber;
 
-    /** The customer's Swish number (123 followed by 7 digits). */
+    /** The customer's Swish number (123 followed by 7 digits). Required since 1.9.0. */
+    @NotBlank(message = "customerSwishNumber is required")
     @Pattern(regexp = "^123\\d{7}$", message = "customerSwishNumber must be 123 followed by 7 digits")
     private String customerSwishNumber;
 

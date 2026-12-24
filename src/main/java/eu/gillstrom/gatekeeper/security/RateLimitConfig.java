@@ -37,14 +37,22 @@ import org.springframework.web.servlet.config.annotation.WebMvcConfigurer;
  *
  * <p>The interceptor performs per-path bucket selection, so adding a pattern
  * here is sufficient — see {@code RateLimitInterceptor.selectStore}.</p>
+ *
+ * <p>{@link CountryCodeInterceptor} is registered here as well, after the
+ * rate limit, on the two path prefixes that carry a country code. The order
+ * is deliberate: a request refused for its country code has already drawn on
+ * the caller's bucket, so refusals are limited like any other request.</p>
  */
 @Configuration
 public class RateLimitConfig implements WebMvcConfigurer {
 
     private final RateLimitInterceptor rateLimitInterceptor;
+    private final CountryCodeInterceptor countryCodeInterceptor;
 
-    public RateLimitConfig(RateLimitInterceptor rateLimitInterceptor) {
+    public RateLimitConfig(RateLimitInterceptor rateLimitInterceptor,
+                           CountryCodeInterceptor countryCodeInterceptor) {
         this.rateLimitInterceptor = rateLimitInterceptor;
+        this.countryCodeInterceptor = countryCodeInterceptor;
     }
 
     @Override
@@ -52,5 +60,7 @@ public class RateLimitConfig implements WebMvcConfigurer {
         registry.addInterceptor(rateLimitInterceptor)
                 .addPathPatterns("/v1/attestation/**", "/api/v1/**", "/v1/audit/**",
                         "/v1/gatekeeper/**", "/v1/triangulation/**");
+        registry.addInterceptor(countryCodeInterceptor)
+                .addPathPatterns("/v1/attestation/**", "/v1/triangulation/**");
     }
 }

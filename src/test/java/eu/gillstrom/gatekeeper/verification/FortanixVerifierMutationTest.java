@@ -1,8 +1,8 @@
 package eu.gillstrom.gatekeeper.verification;
 
-import com.fasterxml.jackson.databind.ObjectMapper;
-import com.fasterxml.jackson.databind.node.ArrayNode;
-import com.fasterxml.jackson.databind.node.ObjectNode;
+import tools.jackson.databind.ObjectMapper;
+import tools.jackson.databind.node.ArrayNode;
+import tools.jackson.databind.node.ObjectNode;
 import eu.gillstrom.gatekeeper.model.HsmVendor;
 import eu.gillstrom.gatekeeper.testsupport.TestPki;
 import org.bouncycastle.asn1.ASN1ObjectIdentifier;

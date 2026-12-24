@@ -88,11 +88,21 @@ public class IssuanceConfirmationResponse {
         ANOMALY_UNKNOWN_VERIFICATION,
         ANOMALY_NONCE_MISMATCH,
         /**
-         * ANOMALY: the submitted certificate is already stored on another
-         * registry entry. Appears only in the {@code 409} answer and on the
+         * ANOMALY: the submitted certificate, or another certificate for the
+         * same key and Swish number, is already stored on another registry
+         * entry. Appears only in the {@code 409} answer and on the
          * {@code CONFIRM} audit entry; the entry confirmed is left unchanged.
          */
         ANOMALY_CERTIFICATE_ALREADY_REGISTERED,
+        /**
+         * ANOMALY: the confirmation, or the subject of the submitted
+         * certificate ({@code O} and {@code CN}), names another customer
+         * (organisation number or Swish number) than the verification it
+         * refers to, or the verification names none. Appears only in the
+         * {@code 409} answer and on the {@code CONFIRM} audit entry; the entry
+         * is left unchanged and its nonce unspent. Added in 1.9.0.
+         */
+        ANOMALY_CUSTOMER_MISMATCH,
         /**
          * Key lifecycle (since the lifecycle endpoint): the issued
          * certificate was rotated out by a {@code ROTATED} event. Reached only
@@ -102,7 +112,9 @@ public class IssuanceConfirmationResponse {
         /**
          * Key lifecycle: the issued certificate was revoked by a
          * {@code REVOKED} event. Reached from {@link #VERIFIED_AND_ISSUED} or
-         * {@link #SUPERSEDED}; final.
+         * {@link #SUPERSEDED}. Final for the issuer; the supervisor, and only
+         * the supervisor, can lift it with a {@code REINSTATED} event, which
+         * puts back the status the entry had before (1.9.0).
          */
         REVOKED,
         /**

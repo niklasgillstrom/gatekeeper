@@ -16,7 +16,7 @@ The Securosys Primus path is the intended primary path for the case-study deploy
 
 - **Java 21** (LTS).
 - **Maven ≥ 3.8.1** (enforced by `maven-enforcer-plugin`; recent stable 3.9.x recommended).
-- **An NVD API key** for the OWASP Dependency-Check scan, read from the environment variable `NVD_API_KEY` (`nvdApiKeyEnvironmentVariable` in `pom.xml`); dependency-check-maven 13.0.0 does not run without one. Obtain a free key at https://nvd.nist.gov/developers/request-an-api-key. With it, the first scan takes ~5 minutes.
+- **An NVD API key** for the OWASP Dependency-Check scan, read from the environment variable `NVD_API_KEY` (`nvdApiKeyEnvironmentVariable` in `pom.xml`); dependency-check-maven 13.0.0 did not run without one, and this has not been tried with 13.1.0. Obtain a free key at https://nvd.nist.gov/developers/request-an-api-key. With it, the first scan takes ~5 minutes.
 
 Build the production JAR:
 
@@ -26,7 +26,7 @@ mvn -U clean package
 NVD_API_KEY=... mvn -Powasp verify
 ```
 
-The artefact lands in `target/gatekeeper-1.8.0.jar`. (The 1.7.0 dependency versions — Spring Boot 4.1.2, Jackson 3.2.4 / 2.22.4, swagger-ui 5.34.1, maven-enforcer-plugin 3.7.0 — were not available to the build that produced the 1.7.0 test results, which ran against the 1.6.0 versions; build and test once with network access before deploying.)
+The artefact lands in `target/gatekeeper-1.9.0.jar`.
 
 ### 1.2 Runtime environment (production host)
 
@@ -51,6 +51,8 @@ Source: the NCA's own PKI / signing-cert issuer. In Sweden, FI's organisation ce
 
 Format: PKCS#12 (`.p12` or `.pfx`) by default; since 1.7.0 any JCA keystore type, so that the key can stay in an HSM (§2.5). The same key signs receipts, confirmation responses, audit entries, settlement verdicts, triangulation reports and exports.
 
+`gatekeeper.signing.algorithm` has to be one of `SHA256withRSA`, `SHA384withRSA`, `SHA512withRSA`, `SHA256withECDSA`, `SHA384withECDSA`, `SHA512withECDSA` and `Ed25519`, the seven that hsm and railgate accept on a receipt and a verdict; any other value stops the start *(1.9.0; until 1.8.0 any JCA name was taken, and a receipt signed with another algorithm was refused by every party that checked it)*. The certificate's validity period stops nothing: hsm and railgate trust the certificate by its fingerprint. Where it stands is logged at WARN at start when the certificate has expired, is not yet valid or has 30 days or less left, and `GET /v1/gatekeeper/health` shows it as `signingCertificateValidity` (`VALID`, `EXPIRES_SOON`, `EXPIRED`, `NOT_YET_VALID`) with `signingCertificateNotAfter` *(1.9.0)*.
+
 ### 2.2 Server-TLS keystore (`GATEKEEPER_SERVER_KEYSTORE`)
 
 Holds the gatekeeper's **server-side TLS certificate** and private key — distinct from 2.1 above. This is what the gatekeeper presents to incoming TLS clients.
@@ -66,7 +68,7 @@ A client's role (`SUPERVISOR`, `FE`, `SETTLEMENT_RAIL`) and the principal that b
 Place here only:
 
 - the NCA's own CA, which issues the client certificates of NCA staff, supervisees and the settlement rail; or
-- a CA whose validation of that subject attribute the NCA relies on for all its clients — for example a public CA that verifies the organisation number it writes into `SERIALNUMBER`, as in the Expisoft examples in Section 4.
+- a CA whose validation of that subject attribute the NCA relies on for all its clients — for example a qualified trust service provider on an EU trusted list, which verifies the registration number it writes into `organizationIdentifier` (Section 4).
 
 Do not place a supervisee's own internal CA here. It could issue a certificate whose subject matches the supervisor mapping, or another financial entity's principal. *(Corrected in 1.8.0: this section used to name "the FE's own internal CA" as a typical entry, which contradicted `THREAT_MODEL.md`, where client certificates are NCA-issued. Binding a role to the CA a certificate chains to is not implemented.)*
 
@@ -76,7 +78,7 @@ Holds the **CA certificates that the gatekeeper accepts as legitimate issuers** 
 
 A bundle certificate that is issued by another certificate in the same bundle is used as an intermediate; every other bundle certificate is a trust anchor. At Step 7 the gatekeeper builds a PKIX path from the submitted certificate to a trust anchor, using as intermediates the bundle's intermediates and any further certificates the FE sends after the signing certificate in `signingCertificatePem`.
 
-A sample `issuer-ca-bundle.pem` ships in the classpath as a placeholder: Getswish Root CA v2 for Swish as trust anchor and Swish Customer CA1 v2 for Swish, the CA that issues Swish signing certificates, as intermediate. Production deployments override the path to point at the operator-controlled bundle. Once the path is set, the file it names is the bundle: if it is not a file, or holds no certificate, the gatekeeper does not start (since 1.8.0; until 1.7.0 it logged a WARN and ran on the placeholder).
+A sample `issuer-ca-bundle.pem` ships in the classpath as a placeholder: Getswish Root CA v2 for Swish as trust anchor and Swish Customer CA1 v2 for Swish, the CA that issues Swish signing certificates, as intermediate. It holds Getswish's own branch of the Swish hierarchy only. A customer certificate issued under a bank's branch (its own customer CA and root under Swish Root CA v2) does not validate against it, and its confirmation is refused; without a configured path the gatekeeper says so at WARN at start *(1.9.0)*. Production deployments override the path to point at the operator-controlled bundle, with every branch whose certificates the supervisor accepts. Once the path is set, the file it names is the bundle: if it is not a file, or holds no certificate, the gatekeeper does not start (since 1.8.0; until 1.7.0 it logged a WARN and ran on the placeholder).
 
 ### 2.5 Receipt-signing key in an HSM, and its attestation *(since 1.7.0; optional, off by default)*
 
@@ -113,12 +115,12 @@ The attestation is verified once, at start-up, with the same verifier the gateke
 | `gatekeeper.timestamping.trusted-certs-path` | empty | PEM with at least one certificate: the TSA certificate and/or its CA(s); required for `entry` and `anchor`. When set in any mode, the chain check validates stored tokens and anchor records |
 | `gatekeeper.timestamping.hash-algorithm` | `SHA-256` | the only accepted value |
 | `gatekeeper.timestamping.policy-oid` | empty | sent as `reqPolicy` and checked on the response when the token is obtained |
-| `gatekeeper.timestamping.connect-timeout-ms` / `read-timeout-ms` | `5000` / `10000` | TSA connection timeouts |
+| `gatekeeper.timestamping.connect-timeout-ms` / `read-timeout-ms` | `5000` / `10000` | time to connect to the TSA / time for the whole exchange, connecting included *(since 1.9.0; until then the time for each read, which a TSA sending one byte at a time never exceeded)* |
 | `gatekeeper.timestamping.entry-token-tolerance-seconds` | `300` | how far an entry token's `genTime` may be from the entry's own timestamp, in either direction (> 0); applied when a token is stored and by the chain check *(since 1.8.0)* |
 | `gatekeeper.timestamping.anchor-interval-seconds` | `3600` | anchor mode: interval between attempts (> 0) |
 | `gatekeeper.timestamping.anchor-path` | `<gatekeeper.audit.path>.tsa-anchors.jsonl` | anchor mode: the anchor record file, created on the first anchor (0640) |
 
-`entry` gives every new audit entry a token over SHA-256 of its signature input. The TSA call is made while the append lock is held, so each audited request can wait up to the sum of the timeouts; a TSA failure writes the entry without a token, counted by `untimestampedEntries` on `/v1/gatekeeper/health`. Size the timeouts accordingly, or use `anchor`. An entry token is kept only if its `genTime` is within `entry-token-tolerance-seconds` of the entry's timestamp, and the chain check refuses a stored entry token that is not *(since 1.8.0)*: the host clock must therefore follow the TSA's. If the two differ by more than the tolerance, new entries are written without tokens (WARN "compare the clock of this host with the TSA's"); if entries written by 1.7.0 carry tokens further off than that, the chain check reports them after the upgrade until the tolerance is raised to cover the difference that existed. `anchor` time-stamps the chain head at start-up and then every interval when the head has moved; records are fsynced to the anchor file and served on `GET /v1/gatekeeper/anchor/timestamps`. Each token is validated before it is stored. Misconfiguration (unknown mode, missing URL or trust file, a non-http(s) URL, another hash algorithm, an unparseable policy OID, non-positive timeouts, interval or entry-token tolerance, an unreadable trust file, an anchor file with an unparseable line before the last) stops start-up; a torn last anchor line is removed with a WARN. TSA certificate revocation is not checked. A qualified TSA is chosen through `tsa-url` and `trusted-certs-path`; **only a local BouncyCastle TSA has been used in tests.**
+`entry` gives every new audit entry a token over SHA-256 of its signature input. The TSA call is made while the append lock is held, so each audited request can wait up to `read-timeout-ms`; a TSA failure writes the entry without a token, counted by `untimestampedEntries` on `/v1/gatekeeper/health`. Size that timeout accordingly, or use `anchor`. An entry token is kept only if its `genTime` is within `entry-token-tolerance-seconds` of the entry's timestamp, and the chain check refuses a stored entry token that is not *(since 1.8.0)*: the host clock must therefore follow the TSA's. If the two differ by more than the tolerance, new entries are written without tokens (WARN "compare the clock of this host with the TSA's"); if entries written by 1.7.0 carry tokens further off than that, the chain check reports them after the upgrade until the tolerance is raised to cover the difference that existed. `anchor` time-stamps the chain head at start-up and then every interval when the head has moved; records are fsynced to the anchor file and served on `GET /v1/gatekeeper/anchor/timestamps`. Each token is validated before it is stored. Misconfiguration (unknown mode, missing URL or trust file, a non-http(s) URL, another hash algorithm, an unparseable policy OID, non-positive timeouts, interval or entry-token tolerance, an unreadable trust file, an anchor file with an unparseable line before the last) stops start-up; a torn last anchor line is removed with a WARN. TSA certificate revocation is not checked. A qualified TSA is chosen through `tsa-url` and `trusted-certs-path`; **only a local BouncyCastle TSA has been used in tests.**
 
 ### 2.7 Trust anchors obtained from the manufacturers *(since 1.7.0; optional)*
 
@@ -162,6 +164,7 @@ Start-up is refused, with an `IllegalStateException` naming the property and the
 | `GATEKEEPER_TRUSTSTORE_PASSWORD` | Password for above | Yes | (from secrets manager) |
 | `GATEKEEPER_AUDIT_PATH` | Path to the hash-chained audit log journal | No (has default) | `/var/lib/gatekeeper/audit-log.jsonl` |
 | `GATEKEEPER_REGISTRY_PATH` | Path to the file-backed approval-registry journal | No (has default) | `/var/lib/gatekeeper/approval-registry.jsonl` |
+| `GATEKEEPER_COUNTRY_CODES` | `gatekeeper.country-codes` (since 1.9.0): the country codes this gatekeeper serves, comma-separated. A request under any other code is answered 400 `country_code_not_served`. hsm's `swish.gatekeeper.country-code` has to be one of them | No (`SE`) | `SE` |
 | `GATEKEEPER_RETIRED_KEYS` | Comma-separated PEMs of historical signing certs (for retroactive verification of receipts within retention window; the audit-chain integrity check also accepts entry signatures under them). Never list a compromised key (§9) | No (empty default) | (multiline PEM block, newlines as `\n`) |
 | `GATEKEEPER_REQUIRE_FIPS_APPROVED_MODE` | `gatekeeper.key-policy.require-fips-approved-mode` (since 1.7.0): require supervised keys' attestations to state FIPS-approved mode; only a YubiHSM 2 attestation can, and the reference one does not | No (`false`) | `false` |
 | `GATEKEEPER_TRUST_ANCHOR_<KEY>` | `gatekeeper.trust-anchors.<key>` (since 1.7.0): PEM file replacing a pinned trust anchor (§2.7); `<KEY>` is `YUBICO`, `SECUROSYS`, `MARVELL`, `GOOGLE_OWNER`, `THALES`, `CRYPTO4A`, `FORTANIX` or `ENTRUST`. Not tested as environment variables | No (empty: pinned anchor) | `/etc/gatekeeper/anchors/securosys-root.pem` |
@@ -169,6 +172,8 @@ Start-up is refused, with an `IllegalStateException` naming the property and the
 | `OSS_INDEX_TOKEN` | Sonatype Guide token (`sonatype_pat_…`) for the OSS Index analyzer of the OWASP scan (build/CI side); without it that analyzer is disabled | Recommended for `-Powasp` | (from Sonatype Guide) |
 
 The HSM, attestation and time-stamping properties of §2.5 and §2.6 have no environment variables of their own in the shipped profiles; set them in a configuration overlay (`--spring.config.additional-location=...`), as `application-nca.yaml` and `application-org.yaml` show in commented form.
+
+The revocation check of client certificates (§4.3) is set with `gatekeeper.security.mtls.revocation.enabled` (`GATEKEEPER_MTLS_REVOCATION_ENABLED`, `true`) and `.interval-seconds` (`GATEKEEPER_MTLS_REVOCATION_INTERVAL_SECONDS`, 3600, at least 60) in the `nca` and `org` profiles, and with `.path` (beside the audit log) in an overlay.
 
 Production secrets (`*_PASSWORD`) MUST come from the NCA's secrets manager, not from a checked-in file.
 
@@ -191,74 +196,66 @@ Commented examples for an HSM-held seal, its attestation and time-stamping (§2.
 
 ## 4. Role mapping — production override
 
-`application-nca.yaml` ships with example CN-pattern → role mappings. **These are illustrative templates**, not production-ready patterns; a real NCA deployment must override them with patterns matching its actual client-cert PKI.
+`application-nca.yaml` ships with three placeholder mappings (`(?!)REPLACE-WITH-THE-EXACT-NAME-OF-THE-SUPERVISOR` and the same for the issuer and the settlement rail). `(?!)` matches nothing, so with the shipped profile no certificate has a role, whatever its name. A deployment replaces each pattern with the exact value in that party's client certificate. *(Changed in 1.9.0: until 1.8.0 the profile shipped patterns that matched families of names, `^FI-.*$`, `^FE-.*$|^GetSwish.*$|^.*-FE$` and `^RAIL-.*$`, and this section showed `^556[0-9]{4}-[0-9]{4}$` as a pattern for the `FE` role.)*
 
-### 4.1 Principal extractor — CN vs SERIALNUMBER
+### 4.1 Which attribute names the caller
 
-Swedish Expisoft-issued **organisationscertifikat** (the standard client-cert format used by Finansinspektionen and Swedish FEs) carry the org-/myndighetsnummer in the **`SERIALNUMBER` attribute of the subject DN**, not in `CN`. A typical FI organisation certificate has:
+The client certificates of the three parties are assumed to be qualified certificates issued by trust service providers on the EU trusted lists (Regulation (EU) No 910/2014). A qualified certificate for a legal person names its holder in the `organizationIdentifier` attribute of the subject (OID 2.5.4.97) as a registration scheme, a country code, a hyphen and the registration number (ETSI EN 319 412-1, clause 5.1.4), for example:
 
 ```
 Subject:
    C=SE
    O=Finansinspektionen
-   SERIALNUMBER=202100-4235        ← myndighetsnummer (stable identifier)
-   CN=Finansinspektionen           ← typically the organisation name
+   organizationIdentifier=NTRSE-2021004235   ← scheme NTR, country SE, organisation number
+   CN=Finansinspektionen
 ```
 
-The default `gatekeeper.security.mtls.principal-attribute` is `CN`, which works for non-Swedish PKI but is suboptimal for Expisoft-style certs because CN can change at certificate renewal. For Swedish deployments, override to:
+The default `gatekeeper.security.mtls.principal-attribute` is `CN`. The organisation's name can change when a certificate is renewed; the registration number does not. Name the caller by it:
 
 ```yaml
 gatekeeper:
   security:
     mtls:
-      principal-attribute: SERIALNUMBER
+      principal-attribute: 2.5.4.97
 ```
 
-This makes the extracted principal the org-/myndighetsnummer, which is stable across renames and renewals.
+The attribute is given by a dotted OID or by a name such as `CN` or `SERIALNUMBER`. The form of the value is the issuer's: read it off each party's actual certificate before writing the pattern.
 
-### 4.2 Role-mapping examples
+### 4.2 A pattern names one party
 
-The defaults shipped with the build are:
-
-```yaml
-gatekeeper:
-  security:
-    roles:
-      mappings:
-        - cn-pattern: "^FI-.*$|^supervisor-.*$|^NCA-.*$"
-          roles: [SUPERVISOR]
-        - cn-pattern: "^FE-.*$|^GetSwish.*$|^.*-FE$"
-          roles: [FE]
-      default-roles: []
-```
-
-These are **fictional** — they exist so the reference build has working examples for tests. A real Swedish FI deployment overrides them with org-nummer-based patterns:
+A role is read from the subject attribute alone (Section 2.3), so **each pattern has to name one party exactly**: `^`, the party's full value, `$`.
 
 ```yaml
-# Production override for Swedish FI deployment using Expisoft client certs
 gatekeeper:
   security:
     mtls:
-      principal-attribute: SERIALNUMBER
+      principal-attribute: 2.5.4.97
     roles:
       mappings:
-        - cn-pattern: "^202100-4235$"             # Finansinspektionen
+        - cn-pattern: "^NTRSE-2021004235$"        # Finansinspektionen
           roles: [SUPERVISOR]
-        - cn-pattern: "^556[0-9]{4}-[0-9]{4}$"    # Any Swedish AB org-nr
+        - cn-pattern: "^NTRSE-5564801213$"        # Getswish AB
           roles: [FE]
+        - cn-pattern: "^NTRSE-2021002684$"        # Sveriges riksbank
+          roles: [SETTLEMENT_RAIL]
       default-roles: []                            # deny by default
 ```
 
-Note that `cn-pattern` is a regex matched against the **extracted principal**, regardless of which DN attribute principal-attribute names from. The name `cn-pattern` is historical; for Expisoft deployments it is matching on SERIALNUMBER content.
+A pattern that matches a family of names gives the role to every certificate in that family that any CA in the truststore issues: `^.* AB$` or a pattern for "any organisation number" makes every company with a qualified certificate an issuer here. Several parties in one role are listed one by one, `^(NTRSE-5564801213|NTRSE-5560000000)$`, never described by their common form. The first mapping that matches decides, and `default-roles: []` leaves a certificate that matches none without a role.
 
-For **finer-grained FE allow-listing** (only specific supervisee org-numbers, not every Swedish AB), expand the pattern to a list of explicit org-numbers:
+`cn-pattern` is matched against the value of whichever attribute `principal-attribute` names; the name is historical. A pattern that is not a regular expression stops the start *(1.9.0)*.
 
-```yaml
-        - cn-pattern: "^(5564801213|5560000000|5561234567)$"   # explicit FE org-nrs
-          roles: [FE]
-```
+A separate config overlay (`application-nca-overrides.yaml` loaded via `--spring.config.additional-location=...`) keeps the mappings out of the bundled profile.
 
-A separate config overlay (`application-nca-overrides.yaml` loaded via `--spring.config.additional-location=...`) is the recommended way to keep the FE allow-list maintainable without editing the bundled profile.
+### 4.3 A client certificate that is revoked
+
+A role mapping names a party, not a certificate, so a stolen certificate has its party's role for as long as it is valid. Two things end that *(1.9.0)*:
+
+- **The certificate authority (CA) that issued the certificate revokes it.** With mTLS on, the gatekeeper asks the CA of every client certificate that holds a role, by OCSP and then by CRL at the addresses the certificate names, when the certificate is first seen and then every `gatekeeper.security.mtls.revocation.interval-seconds` (default 3600, at least 60). A certificate its CA states to be revoked is refused with 403 `client_certificate_revoked` from then on. The revocation is written to `gatekeeper.security.mtls.revocation.path` (beside the audit log unless set) and read again at start, and no later answer removes it. The gatekeeper has to be able to reach those addresses over HTTP; the JDK's proxy settings apply.
+- **Only a known revocation stops a certificate.** One about which no statement can be had, because its CA cannot be reached, the statement cannot be checked, or the certificate names no address, is let through. The log says so at WARN, and `GET /v1/gatekeeper/health` shows it under `clientCertificateRevocation` (`certificatesFollowed`, `certificatesRevoked`, `certificatesWithoutStatement`, `latestStatementAt`). Watch `certificatesWithoutStatement`: while it is above 0, a revocation of one of those certificates would not be seen.
+- **The supervisor takes the name out.** Revocation at the CA does not by itself stop a certificate at once: it takes effect at the next check that reaches the CA. Removing the party's mapping and restarting the gatekeeper takes the role away immediately and needs no answer from anyone.
+
+`gatekeeper.security.mtls.revocation.enabled=false` switches the check off. A line of the revocation file that cannot be read stops the start: without it, the certificate it names would be let through again.
 
 **Three roles** are defined and have meaning to the authorisation matchers in `SecurityConfig`:
 
@@ -268,10 +265,10 @@ A separate config overlay (`application-nca-overrides.yaml` loaded via `--spring
 | `FE` | Verify protocol: `POST /v1/attestation/{cc}/verify`, `verify/batch`, `confirm`, and since 1.7.0 `POST /v1/attestation/{cc}/lifecycle` — a status change only for an entry whose verification the same principal performed, `SIGNED` for any. For supervisees calling the gatekeeper. |
 | `SETTLEMENT_RAIL` (since v1.2.0) | Settlement-time signature verification only: `POST /api/v1/verify`. For the central-bank settlement-rail operator (Sveriges Riksbank for RIX-INST; ECB for TIPS, etc.). |
 
-**Production role-mapping for `SETTLEMENT_RAIL`** — example for Swedish RIX-INST integration via Expisoft-issued client cert:
+**Role mapping for `SETTLEMENT_RAIL`** — the settlement rail is named exactly, like the other two (Section 4.2):
 
 ```yaml
-        - cn-pattern: "^202100-2684$"             # Sveriges Riksbank
+        - cn-pattern: "^NTRSE-2021002684$"        # Sveriges riksbank
           roles: [SETTLEMENT_RAIL]
 ```
 
@@ -289,7 +286,7 @@ The first startup of a new deployment should follow this sequence to verify the 
 
 ```bash
 # 1. Verify the JAR exists and has the right version
-java -jar target/gatekeeper-1.8.0.jar --version 2>&1 | head
+java -jar target/gatekeeper-1.9.0.jar --version 2>&1 | head
 
 # 2. Pre-flight: keystore reachability and password correctness
 keytool -list -keystore "$GATEKEEPER_SEAL_KEYSTORE" -storepass "$GATEKEEPER_SEAL_KEYSTORE_PASSWORD" -storetype PKCS12
@@ -297,7 +294,7 @@ keytool -list -keystore "$GATEKEEPER_SERVER_KEYSTORE" -storepass "$GATEKEEPER_SE
 keytool -list -keystore "$GATEKEEPER_TRUSTSTORE" -storepass "$GATEKEEPER_TRUSTSTORE_PASSWORD" -storetype PKCS12
 
 # 3. Boot with the NCA profile
-java -jar target/gatekeeper-1.8.0.jar --spring.profiles.active=nca
+java -jar target/gatekeeper-1.9.0.jar --spring.profiles.active=nca
 
 # 4. In another shell, smoke-test the endpoints that need no role. The nca
 #    profile still requires a client certificate at the TLS layer
@@ -357,7 +354,18 @@ curl -sw '%{http_code}\n' --cacert <ca> --cert <fe-cert> --key <fe-key> \
 # Expected: 200
 ```
 
-If any of these gives the wrong code, the role mapping is misconfigured. Inspect the gatekeeper logs at startup — they print the resolved role count and (at DEBUG) the role assigned to each principal that connects.
+```bash
+# D. The revocation check has reached every certificate authority that issued a client certificate (1.9.0)
+curl -s --cacert <ca> --cert <supervisor-cert> --key <supervisor-key> \
+     https://gatekeeper.fi.se:8443/v1/gatekeeper/health
+# Expected, a few seconds after each client has made its first request:
+#   "clientCertificateRevocation": {"enabled": true, "certificatesFollowed": <clients seen>,
+#     "certificatesRevoked": 0, "certificatesWithoutStatement": 0, "latestStatementAt": "<now>"}
+```
+
+`certificatesWithoutStatement` above 0 means that the issuer of that many client certificates could not be asked: check that the host reaches the OCSP and CRL addresses in the certificates (§4.3).
+
+If any of A–C gives the wrong code, the role mapping is misconfigured. Inspect the gatekeeper logs at startup — they print the resolved role count and (at DEBUG) the role assigned to each principal that connects.
 
 ---
 
@@ -383,14 +391,16 @@ The deployer's responsibilities after handoff are:
 Both journals are append-only; only the audit log is integrity-protected:
 
 - The audit log is hash-chained and per-entry-signed, with a per-key chain since 1.7.0; chain integrity is checked at startup (a WARN if the chain does not verify) and by `AppendOnlyFileAuditLog.verifyChainIntegrity()` behind `GET /v1/gatekeeper/health` (cached, `chainCheckedAt`). An export does not run the check; verify the exported chain independently (`FORENSIC_INSPECTION.md`).
-- The approval registry journal is a flat append-only operations log (`REGISTER` / `CONFIRM` and, since 1.7.0, `STATUS_CHANGE`) without hash chain or signature; the in-memory index is rebuilt by replaying the journal at startup. A build older than 1.7.0 skips `STATUS_CHANGE` lines, so a downgrade loses lifecycle status changes.
+- The approval registry journal is a flat append-only operations log (`REGISTER` / `CONFIRM` and, since 1.7.0, `STATUS_CHANGE`) without hash chain or signature; the in-memory index is rebuilt by replaying the journal at startup. A build older than 1.7.0 skips `STATUS_CHANGE` lines, so a downgrade loses lifecycle status changes. Since 1.9.0 start-up fails on a line that is not a record or cannot be applied; only what follows the last newline, the remains of an append that did not complete, is ignored.
 - In time-stamping anchor mode (§2.6) the anchor record file (`<audit path>.tsa-anchors.jsonl` by default) belongs with the audit log; the chain check reads it when trusted TSA certificates are configured, and an anchor that names an entry beyond a restored, shorter log fails the check.
+- With mTLS on, the file of revoked client certificates (`<audit path>.revoked-client-certificates.jsonl` by default, §4.3) belongs with them *(1.9.0)*: restoring an older copy lets a client certificate that was seen revoked through again until the certificate authority that issued it has been asked anew.
+- Beside each journal the gatekeeper keeps an empty `<journal>.lock` file and holds an operating-system lock on it while it runs *(1.9.0)*. A second gatekeeper process started on the same journals stops at start with `… is held by another process`; until 1.8.0 it ran, and the two wrote into the same files. The lock files hold nothing and need no backup. A file system that does not support locks (some network mounts) fails the start in the same place.
 
 Backup procedure:
 
 1. Snapshot the journal directory (atomic filesystem snapshot, ZFS / LVM / equivalent) at the operator's chosen cadence — at minimum daily for production.
 2. Off-site replicate the snapshot per the NCA's standard backup policy.
-3. To restore: stop the gatekeeper, replace the journal directory contents from the latest snapshot, restart. The startup replay logs a chain that does not verify at WARN, and refuses to start if a line other than the last does not parse.
+3. To restore: stop the gatekeeper, replace the journal directory contents from the latest snapshot, restart. The startup replay logs a chain that does not verify at WARN. It refuses to start if a line of the audit log other than the last does not parse and, since 1.9.0, if any line of the registry journal is not a record or cannot be applied.
 
 The approval registry cannot be rebuilt from the audit log. Since 1.7.0 a v2 audit entry also carries the key fingerprint, the issued certificate's serial and issuer and the registry status, but not the issued certificate itself, the confirmation nonce, the parties or the submitted evidence (only digests of the requests), and entries written before 1.7.0 carry none of these. Losing the registry file without a backup loses the settlement-time lookup for every issued certificate; back it up with the audit log.
 
@@ -421,8 +431,22 @@ Two failure modes:
 | Start-up fails with `Trust anchor gatekeeper.trust-anchors.<key> (<path>): …` or `Unknown trust anchor …` | The file named for that key is missing, not PEM, of the wrong type, key or curve, not self-signed, or the key name is misspelt (§2.7) | Fix the file or the key name, or blank the value to use the pinned anchor |
 | WARN `Trust anchor …: the override … is NOT the pinned anchor` | The file differs from the pinned constant | Expected for a deliberately different root; otherwise compare it with the manufacturer's published root before production (§2.7) |
 | Start-up fails in `AuditTimestamping` | Time-stamping misconfigured (§2.6) | Set `tsa-url` and `trusted-certs-path`, or `mode: "off"` |
-| Audited requests slow, `untimestampedEntries` rising | TSA slow or unreachable in `entry` mode | Fix the TSA link, lower the timeouts, or use `anchor` mode |
+| Audited requests slow, `untimestampedEntries` rising | TSA slow or unreachable in `entry` mode | Fix the TSA link, lower `read-timeout-ms`, or use `anchor` mode |
+| Start-up fails with `Approval-registry journal …: line N …. Refusing to start` *(1.9.0)* | The registry journal has a line that is not a record, or that records something the lines before it rule out (a damaged line, a line edited or removed by hand, a `REGISTER` or `CONFIRM` that is there twice, as after a backup was appended to the journal, or two records that a 1.7.0 build ran together after a failed write) | Restore the journal from a backup, or correct the line after comparing it with the audit log, which holds the same events. Until 1.8.0 the line was skipped with a WARN, and a revocation on it was lost |
+| `400` on every `verify` after the upgrade to 1.9.0 | The client does not send `customerOrganisationNumber` and `customerSwishNumber`, which are required since 1.9.0 | hsm sends both (1.8.0 and 1.9.0). Change any other client to name the customer of the key |
+| `409` `ANOMALY_CUSTOMER_MISMATCH` on `confirm` *(1.9.0)* | `swishNumber` or `organisationNumber` of the confirmation is not the customer of the verification, or the verification was registered before 1.9.0 without a customer | Nothing was changed and the nonce is unspent: confirm with the verification's own numbers. If the certificate was issued to another customer than the key was verified for, that is the finding. A verification without a customer has to be made again |
+| Start-up fails with `Audit log corruption at line N of …` or `Failed to load timestamp anchor file …: Timestamp anchor file corruption at line N …` | A line of the audit log or the anchor file that ends in a newline cannot be read. Such a line was written whole and acknowledged, so this is damage or editing, not an interrupted write. Until 1.8.0 the last line was removed in this state *(changed in 1.9.0)* | Restore the file from a backup. If there is none, keep a copy of the damaged file, compare the line with the registry journal and with the receipt the financial entity holds for that `verificationId`, and remove the line only as a recorded decision: the entry it held is then missing from the chain |
 
+| `409` `KEY_ALREADY_REGISTERED` on `verify` *(1.9.0)* | A certificate is already registered for this key and this Swish number, whatever its status | A key has one certificate for a Swish number. A renewal takes a new key in the HSM, with its own attestation |
+| `409` `ANOMALY_CUSTOMER_MISMATCH` on `confirm` although the confirmation's numbers are right *(1.9.0)* | The subject of the submitted certificate does not name the customer: `O` is not the organisation number or `CN` is not the Swish number of the verification, or the subject has more or fewer than one of each | The issuer has to issue the certificate as `C=SE, O=<organisation number>, CN=<Swish number>`. hsm's built-in test issuer does so from 1.9.0; hsm 1.8.0's does not |
+| `400` on `confirm` with `issued is required` or `nonIssuanceReason is required when issued is false` *(1.9.0)* | The confirmation does not say whether the certificate was issued, or says it was not without saying why | Send `issued`, and with `issued=false` a reason |
+| `400` `country_code_not_served` *(1.9.0)* | The path names a country code that is not in `gatekeeper.country-codes` | Call under a served code, or add the code (§3) |
+| `403` `client_certificate_revoked` *(1.9.0)* | The issuer of the client certificate has stated it revoked, now or at an earlier check | The party needs a new certificate; a seen revocation is not removed (§4.3) |
+| `403` `SUPERVISOR_REQUIRED` on a `REINSTATED` lifecycle event *(1.9.0)* | Only a caller with the `SUPERVISOR` role lifts a revocation | Send the event with the supervisor's certificate |
+| Start-up fails with `… is held by another process (….lock is locked)` *(1.9.0)* | Another gatekeeper process runs on the same journals, or the file system does not support file locks | Stop the other process; keep the journals on a local file system |
+| Start-up fails with `gatekeeper.security.roles.mappings[i].cn-pattern is not a regular expression` *(1.9.0)* | A role pattern does not compile | Correct the pattern (§4.2) |
+| Start-up fails with `gatekeeper.signing.algorithm … is not one of […]` *(1.9.0)* | The signing algorithm is not one of the seven that hsm and railgate accept | Set one of them (§2.1) |
+| Start-up fails with `Revoked client certificates …: line N is not a record` *(1.9.0)* | A line of the revocation file that ends in a newline cannot be read | Restore the file from backup. Do not delete the line: the certificate it names would be let through again |
 ---
 
 ## 11. Final pre-production checklist
@@ -437,6 +461,9 @@ Before declaring the deployment production-ready, verify each of the following:
 - [ ] Negative-test §6.A fails the TLS handshake (no cert → denied)
 - [ ] Negative-test §6.B returns 403 (FE cert → no audit access)
 - [ ] Positive-test §6.C returns 200 (FE cert → can verify)
+- [ ] Every role pattern names one party exactly, and none matches a family of names (§4.2)
+- [ ] `/v1/gatekeeper/health` shows `clientCertificateRevocation.certificatesWithoutStatement: 0` after each client's first request (§6.D)
+- [ ] `gatekeeper.country-codes` names the codes this gatekeeper serves and no other (§3)
 - [ ] Audit log journal is created with permissions `0640` owned by the service account
 - [ ] Approval registry journal is created with permissions `0640` owned by the service account
 - [ ] OWASP scan in CI is green (no CVEs ≥ 7.0 unsuppressed)

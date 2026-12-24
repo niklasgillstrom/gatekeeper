@@ -1,19 +1,14 @@
 package eu.gillstrom.gatekeeper.timestamp;
 
-import com.fasterxml.jackson.annotation.JsonInclude;
-import com.fasterxml.jackson.databind.DeserializationFeature;
-import com.fasterxml.jackson.databind.ObjectMapper;
-import com.fasterxml.jackson.databind.SerializationFeature;
-import com.fasterxml.jackson.datatype.jsr310.JavaTimeModule;
+import tools.jackson.databind.MapperFeature;
+import tools.jackson.databind.json.JsonMapper;
 import eu.gillstrom.gatekeeper.util.JournalAppender;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.io.IOException;
-import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.nio.file.StandardOpenOption;
 import java.nio.file.attribute.PosixFilePermission;
 import java.nio.file.attribute.PosixFilePermissions;
 import java.util.ArrayList;
@@ -32,10 +27,11 @@ import java.util.Optional;
  * created with POSIX permissions {@code 0640} where the filesystem supports
  * them.</p>
  *
- * <p>At start-up a trailing line that does not parse (an append cut off by a
- * crash) is removed; an unparseable line before the last one is corruption
- * and makes {@link #readFromDisk()} throw, which the audit chain check reports
- * as a broken chain. The in-memory list serves the endpoints; the chain check
+ * <p>At start-up what follows the last newline is removed when it does not
+ * parse (an append cut off by a crash). A line that ends in a newline and does
+ * not parse is corruption: it stops the start and makes
+ * {@link #readFromDisk()} throw, which the audit chain check reports as a
+ * broken chain. The in-memory list serves the endpoints; the chain check
  * reads the file back from disk.</p>
  */
 public final class TimestampAnchorStore {
@@ -44,19 +40,18 @@ public final class TimestampAnchorStore {
 
     private final Path path;
     private final JournalAppender journal;
-    private final ObjectMapper json;
+    private final JsonMapper json;
     private final List<TimestampAnchorRecord> records = new ArrayList<>();
 
     public TimestampAnchorStore(Path path) {
         this.path = path;
         this.journal = new JournalAppender(path);
-        @SuppressWarnings("deprecation")
-        ObjectMapper mapper = new ObjectMapper()
-                .registerModule(new JavaTimeModule())
-                .disable(SerializationFeature.WRITE_DATES_AS_TIMESTAMPS)
-                .setSerializationInclusion(JsonInclude.Include.ALWAYS)
-                .disable(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES);
-        this.json = mapper;
+        // Fields in declaration order, as in files written before 1.9.0
+        // (Jackson 3 sorts them alphabetically unless told not to). ISO 8601
+        // dates, null fields written and unknown fields ignored are defaults.
+        this.json = JsonMapper.builder()
+                .disable(MapperFeature.SORT_PROPERTIES_ALPHABETICALLY)
+                .build();
     }
 
     public Path path() {
@@ -64,50 +59,31 @@ public final class TimestampAnchorStore {
     }
 
     /**
-     * Load the file if it exists, dropping a torn trailing line. A file that
+     * Load the file if it exists. What follows the last newline is the
+     * remains of an append that did not complete and is removed. A file that
      * does not exist yet is not created here; the first append creates it.
      *
-     * @throws IOException if a line before the last does not parse
+     * @throws IOException if a line that ends in a newline does not parse:
+     *     such a line is a record whose append was acknowledged. Until 1.9.0
+     *     an unreadable last line was removed with its newline as well.
      */
     public synchronized void load() throws IOException {
+        // Held for this process (1.9.0), like the registry journal and the audit log.
+        eu.gillstrom.gatekeeper.util.JournalLock.hold(path, "gatekeeper.timestamping.anchor-path");
         records.clear();
         if (!Files.exists(path)) {
             return;
         }
-        List<String> lines = Files.readAllLines(path, StandardCharsets.UTF_8);
-        boolean tornTrailer = false;
-        for (int i = 0; i < lines.size(); i++) {
-            String line = lines.get(i);
-            if (line.isBlank()) {
-                continue;
-            }
-            try {
-                records.add(json.readValue(line, TimestampAnchorRecord.class));
-            } catch (Exception e) {
-                if (i == lines.size() - 1) {
-                    tornTrailer = true;
-                    log.warn("TimestampAnchorStore: trailing line {} of {} does not parse and is removed "
-                            + "(aborted append). cause={}", i + 1, path.toAbsolutePath(), e.toString());
-                    break;
-                }
-                throw new IOException("Timestamp anchor file corruption at line " + (i + 1) + " of "
-                        + path.toAbsolutePath(), e);
-            }
-        }
-        if (tornTrailer) {
+        String[] torn = new String[2];
+        read(records, torn, " of " + path.toAbsolutePath());
+        if (torn[0] != null) {
+            log.warn("TimestampAnchorStore: trailing line {} of {} does not parse and is removed "
+                    + "(aborted append). cause={}", torn[0], path.toAbsolutePath(), torn[1]);
             StringBuilder sb = new StringBuilder();
             for (TimestampAnchorRecord r : records) {
                 sb.append(json.writeValueAsString(r)).append('\n');
             }
-            Path tmp = path.resolveSibling(path.getFileName() + ".recover");
-            Files.writeString(tmp, sb.toString(), StandardCharsets.UTF_8, StandardOpenOption.CREATE,
-                    StandardOpenOption.TRUNCATE_EXISTING, StandardOpenOption.WRITE);
-            try {
-                Files.move(tmp, path, java.nio.file.StandardCopyOption.ATOMIC_MOVE,
-                        java.nio.file.StandardCopyOption.REPLACE_EXISTING);
-            } catch (Exception atomicFail) {
-                Files.move(tmp, path, java.nio.file.StandardCopyOption.REPLACE_EXISTING);
-            }
+            journal.replaceWith(sb.toString());
         } else if (journal.terminateLastLine()) {
             // A whole last record without its newline was loaded above; the
             // next append would otherwise remove it (JournalAppender).
@@ -115,6 +91,32 @@ public final class TimestampAnchorStore {
                     path.toAbsolutePath());
         }
         applyRestrictivePermissions(path);
+    }
+
+    /**
+     * Reads the records of the file into {@code out}.
+     *
+     * @param torn receives the line number and the cause when the file ends in
+     *     the remains of an append that did not complete: a last line without
+     *     a newline that is not a record
+     * @param where appended to the message of the exception after the line number
+     * @throws IOException when any other line is not a record
+     */
+    private void read(List<TimestampAnchorRecord> out, String[] torn, String where) throws IOException {
+        journal.forEachLine((number, line, whole) -> {
+            if (line.isBlank()) {
+                return;
+            }
+            try {
+                out.add(json.readValue(line, TimestampAnchorRecord.class));
+            } catch (Exception e) {
+                if (whole) {
+                    throw new IOException("Timestamp anchor file corruption at line " + number + where, e);
+                }
+                torn[0] = String.valueOf(number);
+                torn[1] = e.toString();
+            }
+        });
     }
 
     /** Append and fsync one record, then add it to the in-memory list. */
@@ -147,29 +149,16 @@ public final class TimestampAnchorStore {
 
     /**
      * Read the file back from disk, for the chain check. A missing file is an
-     * empty list; a torn trailing line is ignored (it is removed at the next
-     * start-up); any other unparseable line throws.
+     * empty list; what follows the last newline is ignored when it is not a
+     * record (it is removed at the next start-up); any other unparseable line
+     * throws.
      */
     public List<TimestampAnchorRecord> readFromDisk() throws IOException {
         if (!Files.exists(path)) {
             return List.of();
         }
-        List<String> lines = Files.readAllLines(path, StandardCharsets.UTF_8);
         List<TimestampAnchorRecord> out = new ArrayList<>();
-        for (int i = 0; i < lines.size(); i++) {
-            String line = lines.get(i);
-            if (line.isBlank()) {
-                continue;
-            }
-            try {
-                out.add(json.readValue(line, TimestampAnchorRecord.class));
-            } catch (Exception e) {
-                if (i == lines.size() - 1) {
-                    break;
-                }
-                throw new IOException("Timestamp anchor file corruption at line " + (i + 1), e);
-            }
-        }
+        read(out, new String[2], "");
         return out;
     }
 

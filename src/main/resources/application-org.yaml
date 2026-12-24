@@ -54,6 +54,16 @@ gatekeeper:
   security:
     mtls:
       enabled: true
+      # Whether the issuer of each client certificate that holds a role is
+      # asked if the certificate is revoked (1.9.0): by OCSP, then by CRL, at
+      # the addresses in the certificate, when it is first seen and then at
+      # the interval. Only a known revocation refuses a certificate; one about
+      # which no statement can be had is let through and counted on
+      # GET /v1/gatekeeper/health. A revocation, once seen, is kept in the
+      # file named by `path` (beside the audit log unless set).
+      revocation:
+        enabled: ${GATEKEEPER_MTLS_REVOCATION_ENABLED:true}
+        interval-seconds: ${GATEKEEPER_MTLS_REVOCATION_INTERVAL_SECONDS:3600}
       # Subject attribute of the client certificate used as the principal.
       principal-attribute: CN
     roles:
@@ -173,8 +183,9 @@ gatekeeper:
   #            input (the UTF-8 bytes of thisEntryHashHex), stored on the entry
   #            outside the hash. A TSA failure writes the entry without a token;
   #            GET /v1/gatekeeper/health reports untimestampedEntries.
-  #            The TSA call is made while the append lock is held, so its
-  #            timeouts bound the extra latency of every audited request —
+  #            The TSA call is made while the append lock is held, so
+  #            read-timeout-ms, the time for the whole exchange, bounds the
+  #            extra latency of every audited request —
   #            in this profile including every SIGNED lifecycle report (see the
   #            lifecycle rate limit above).
   #   anchor — the chain head is time-stamped every anchor-interval-seconds and

@@ -50,6 +50,47 @@ class NcaProfileAuthorisationTest {
         }
     }
 
+    /**
+     * The role patterns the profile ships are placeholders that match nothing
+     * (1.9.0): with the profile as shipped no certificate has a role, not
+     * even one that carries a placeholder's own text as its name. Until
+     * 1.8.0 the profile shipped patterns for families of names
+     * ({@code ^FI-.*$}, {@code ^FE-.*$|^GetSwish.*$|^.*-FE$},
+     * {@code ^RAIL-.*$|^railgate-.*$}), and every certificate with such a
+     * name from any trusted CA had the role.
+     */
+    @Test
+    void theProfileAsShippedGivesNoCertificateARole() throws Exception {
+        String dir = System.getProperty("java.io.tmpdir") + "/gatekeeper-nca-placeholder-test";
+        for (String cn : new String[] {"REPLACE-WITH-THE-EXACT-NAME-OF-THE-SUPERVISOR",
+            "(?!)REPLACE-WITH-THE-EXACT-NAME-OF-THE-SUPERVISOR", "GetSwish AB", "railgate-1"}) {
+            CERTIFICATES.put(cn, TestPki.selfSignedCa(TestPki.newRsaKeyPair(2048), cn));
+        }
+        try (org.springframework.context.ConfigurableApplicationContext context =
+                     new org.springframework.boot.builder.SpringApplicationBuilder(
+                             DoraAttestationGatekeeperApplication.class)
+                             .profiles("nca")
+                             .run("--gatekeeper.audit.path=" + dir + "/audit-log.jsonl",
+                                     "--gatekeeper.registry.path=" + dir + "/approval-registry.jsonl",
+                                     "--gatekeeper.signing.mode=ephemeral",
+                                     "--server.ssl.enabled=false",
+                                     "--server.port=0")) {
+            mvc = MockMvcBuilders.webAppContextSetup((WebApplicationContext) context)
+                    .addFilters(context.getBean("springSecurityFilterChain", Filter.class))
+                    .build();
+            eu.gillstrom.gatekeeper.security.RoleMappingProperties roles =
+                    context.getBean(eu.gillstrom.gatekeeper.security.RoleMappingProperties.class);
+            assertThat(roles.getMappings()).hasSize(3);
+            for (String cn : new String[] {"FI-supervisor", "FE-bank", "RAIL-riksbank", "GetSwish AB", "railgate-1",
+                "REPLACE-WITH-THE-EXACT-NAME-OF-THE-SUPERVISOR", "(?!)REPLACE-WITH-THE-EXACT-NAME-OF-THE-SUPERVISOR"}) {
+                assertThat(roles.resolve(cn)).as("roles of %s", cn).isEmpty();
+                refused(get("/v1/gatekeeper/health"), cn);
+                refused(json(post("/v1/attestation/SE/verify")), cn);
+                refused(json(post("/api/v1/verify")), cn);
+            }
+        }
+    }
+
     @Test
     void theNcaProfileGrantsEachRoleExactlyItsEndpoints() throws Exception {
         String dir = System.getProperty("java.io.tmpdir") + "/gatekeeper-nca-authz-test";
@@ -61,7 +102,15 @@ class NcaProfileAuthorisationTest {
                                      "--gatekeeper.registry.path=" + dir + "/approval-registry.jsonl",
                                      "--gatekeeper.signing.mode=ephemeral",
                                      "--server.ssl.enabled=false",
-                                     "--server.port=0")) {
+                                     "--server.port=0",
+                                     // The profile ships placeholders (1.9.0); a deployment names
+                                     // each party exactly, as here.
+                                     "--gatekeeper.security.roles.mappings[0].cn-pattern=^FI-supervisor$",
+                                     "--gatekeeper.security.roles.mappings[0].roles=SUPERVISOR",
+                                     "--gatekeeper.security.roles.mappings[1].cn-pattern=^FE-bank$",
+                                     "--gatekeeper.security.roles.mappings[1].roles=FE",
+                                     "--gatekeeper.security.roles.mappings[2].cn-pattern=^RAIL-riksbank$",
+                                     "--gatekeeper.security.roles.mappings[2].roles=SETTLEMENT_RAIL")) {
             mvc = MockMvcBuilders.webAppContextSetup((WebApplicationContext) context)
                     .addFilters(context.getBean("springSecurityFilterChain", Filter.class))
                     .build();

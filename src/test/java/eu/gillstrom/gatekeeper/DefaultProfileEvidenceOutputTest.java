@@ -1,7 +1,7 @@
 package eu.gillstrom.gatekeeper;
 
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectMapper;
 import eu.gillstrom.gatekeeper.audit.AuditAppendRequest;
 import eu.gillstrom.gatekeeper.audit.AuditLog;
 import eu.gillstrom.gatekeeper.timestamp.AuditTimestamping;
@@ -46,7 +46,7 @@ class DefaultProfileEvidenceOutputTest {
 
     private static Set<String> fields(JsonNode node) {
         List<String> names = new ArrayList<>();
-        node.fieldNames().forEachRemaining(names::add);
+        node.propertyNames().iterator().forEachRemaining(names::add);
         return Set.copyOf(names);
     }
 
@@ -72,10 +72,12 @@ class DefaultProfileEvidenceOutputTest {
         assertThat(fields(getJson(mvc, "/v1/gatekeeper/anchor"))).isEqualTo(fields(emptyAnchor));
         assertThat(fields(getJson(mvc, "/v1/gatekeeper/health"))).isEqualTo(Set.of("auditLogReadable",
                 "chainIntact", "chainCheckedAt", "headSequenceNumber", "headTimestamp", "totalEntries",
-                "activeKeyFingerprint", "mode"));
+                "activeKeyFingerprint", "mode",
+                // 1.9.0: where the signing certificate stands in its validity period.
+                "signingCertificateValidity", "signingCertificateNotAfter"));
 
         JsonNode list = getJson(mvc, "/v1/gatekeeper/anchor/timestamps");
-        assertThat(list.get("timestampingMode").asText()).isEqualTo("off");
+        assertThat(list.get("timestampingMode").asString()).isEqualTo("off");
         assertThat(list.get("total").asLong()).isZero();
 
         JsonNode witness = getJson(mvc, "/v1/audit/witness/v-out");
@@ -85,8 +87,8 @@ class DefaultProfileEvidenceOutputTest {
                 "canonicalVersion", "keyFingerprintHex", "certSerialHex", "certIssuerDn", "hsmVendor", "hsmSerial",
                 "registryStatus", "hsmFirmwareVersion", "hsmFipsApprovedMode", "prevKeyEntryHashHex",
                 "timestampTokenBase64"));
-        assertThat(witness.get("canonicalVersion").asText()).isEqualTo("v2");
-        assertThat(witness.get("keyFingerprintHex").asText()).isEqualTo("ab:cd");
-        assertThat(witness.get("prevKeyEntryHashHex").asText()).isEqualTo("0".repeat(64));
+        assertThat(witness.get("canonicalVersion").asString()).isEqualTo("v2");
+        assertThat(witness.get("keyFingerprintHex").asString()).isEqualTo("ab:cd");
+        assertThat(witness.get("prevKeyEntryHashHex").asString()).isEqualTo("0".repeat(64));
     }
 }

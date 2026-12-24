@@ -19,6 +19,7 @@ import java.nio.file.StandardOpenOption;
 import java.util.List;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
  * The audit log after an append that did not complete.
@@ -108,32 +109,65 @@ class AuditLogTornLineTest {
         assertThat(restarted.append(request("5")).sequenceNumber()).isEqualTo(5);
     }
 
+    /** What follows the last newline is what an append left, and start-up removes it. */
+    @Test
+    void whatFollowsTheLastNewlineIsRemovedAtStartUp() throws Exception {
+        AppendOnlyFileAuditLog log = start();
+        log.append(request("1"));
+        log.append(request("2"));
+        String whole = Files.readString(file, StandardCharsets.UTF_8);
+        Files.writeString(file, FRAGMENT, StandardCharsets.UTF_8, StandardOpenOption.APPEND);
+        logged.list.clear();
+
+        AppendOnlyFileAuditLog restarted = start();
+
+        assertThat(Files.readString(file, StandardCharsets.UTF_8)).as("after start-up").isEqualTo(whole);
+        assertThat(warnings()).anyMatch(w -> w.contains("trailing line 3 is not parseable"));
+        assertThat(restarted.size()).isEqualTo(2);
+        restarted.append(request("3"));
+        AppendOnlyFileAuditLog again = start();
+        assertThat(again.size()).isEqualTo(3);
+        assertThat(again.verifyChainIntegrity()).isTrue();
+    }
+
     /**
-     * What start-up removes and an append would not: a last line that is not
-     * an entry but is complete, newline and all. Left in place it would be a
-     * corrupt line in the middle of the log after the next append.
+     * A last line that ends in a newline is an entry whose append was
+     * acknowledged. When it cannot be read the log does not start, and the
+     * file is left as it is. Until 1.9.0 such a line was removed as the
+     * remains of an append: damage to the most recent entry deleted the entry,
+     * and the shorter chain verified.
      */
     @Test
-    void aLastLineThatIsNotAnEntryIsRemovedAtStartUpWithOrWithoutItsNewline() throws Exception {
-        for (String trailer : new String[] {FRAGMENT, "not an entry\n"}) {
-            Files.deleteIfExists(file);
-            AppendOnlyFileAuditLog log = start();
-            log.append(request("1"));
-            log.append(request("2"));
-            String whole = Files.readString(file, StandardCharsets.UTF_8);
-            Files.writeString(file, trailer, StandardCharsets.UTF_8, StandardOpenOption.APPEND);
-            logged.list.clear();
+    void aLastLineWithItsNewlineThatCannotBeReadStopsTheStart() throws Exception {
+        AppendOnlyFileAuditLog log = start();
+        log.append(request("1"));
+        log.append(request("2"));
+        String whole = Files.readString(file, StandardCharsets.UTF_8);
+        List<String> entries = Files.readAllLines(file, StandardCharsets.UTF_8);
+        String[] damaged = {
+                whole + "not an entry\n",
+                entries.get(0) + "\n#" + entries.get(1).substring(1) + "\n"};
+        int[] line = {3, 2};
+        for (int i = 0; i < damaged.length; i++) {
+            Files.writeString(file, damaged[i], StandardCharsets.UTF_8);
 
-            AppendOnlyFileAuditLog restarted = start();
-
-            assertThat(Files.readString(file, StandardCharsets.UTF_8)).as("after start-up").isEqualTo(whole);
-            assertThat(warnings()).anyMatch(w -> w.contains("trailing line 3 is not parseable"));
-            assertThat(restarted.size()).isEqualTo(2);
-            restarted.append(request("3"));
-            AppendOnlyFileAuditLog again = start();
-            assertThat(again.size()).isEqualTo(3);
-            assertThat(again.verifyChainIntegrity()).isTrue();
+            assertThatThrownBy(this::start).isInstanceOf(AuditLogException.class)
+                    .hasMessageStartingWith("Audit log corruption at line " + line[i] + " of " + file.toAbsolutePath())
+                    .hasMessageContaining("Refusing to start");
+            assertThat(Files.readString(file, StandardCharsets.UTF_8)).as("the file is left as it was")
+                    .isEqualTo(damaged[i]);
         }
+    }
+
+    /** The remains of an append at the end do not make a damaged line before them one of them. */
+    @Test
+    void aDamagedLineBeforeTheRemainsOfAnAppendStopsTheStart() throws Exception {
+        AppendOnlyFileAuditLog log = start();
+        log.append(request("1"));
+        Files.writeString(file, "not an entry\n" + FRAGMENT, StandardCharsets.UTF_8, StandardOpenOption.APPEND);
+
+        assertThatThrownBy(this::start).isInstanceOf(AuditLogException.class)
+                .hasMessageStartingWith("Audit log corruption at line 2 of ");
     }
 
     @Test
@@ -170,5 +204,21 @@ class AuditLogTornLineTest {
 
         assertThat(Files.readAllBytes(file)).isEqualTo(before);
         assertThat(warnings()).isEmpty();
+    }
+
+    /** The principal "Åkes Bank" was being written; its "Å" is two bytes, and the write stopped between them. */
+    @Test
+    void anAppendCutOffInsideACharacterDoesNotStopTheStart() throws Exception {
+        AppendOnlyFileAuditLog log = start();
+        log.append(request("1"));
+        Files.writeString(file, "{\"sequenceNumber\":2,\"mtlsClientPrincipal\":\"", StandardCharsets.UTF_8,
+                StandardOpenOption.APPEND);
+        Files.write(file, new byte[] {(byte) 0xC3}, StandardOpenOption.APPEND);
+
+        AppendOnlyFileAuditLog restarted = start();
+
+        assertThat(restarted.size()).isEqualTo(1);
+        assertThat(restarted.append(request("2")).sequenceNumber()).isEqualTo(2);
+        assertThat(start().verifyChainIntegrity()).isTrue();
     }
 }

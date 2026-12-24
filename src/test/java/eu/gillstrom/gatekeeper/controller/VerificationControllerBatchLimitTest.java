@@ -1,7 +1,6 @@
 package eu.gillstrom.gatekeeper.controller;
 
-import com.fasterxml.jackson.databind.ObjectMapper;
-import com.fasterxml.jackson.datatype.jsr310.JavaTimeModule;
+import tools.jackson.databind.ObjectMapper;
 import eu.gillstrom.gatekeeper.model.BatchVerificationResponse;
 import eu.gillstrom.gatekeeper.model.VerificationRequest;
 import eu.gillstrom.gatekeeper.service.ApprovalRegistry;
@@ -53,7 +52,6 @@ class VerificationControllerBatchLimitTest {
                 new VerificationController(verificationService, approvalRegistry);
         mockMvc = MockMvcBuilders.standaloneSetup(controller).build();
         json = new ObjectMapper();
-        json.registerModule(new JavaTimeModule());
     }
 
     @Test
@@ -93,6 +91,21 @@ class VerificationControllerBatchLimitTest {
     }
 
     /**
+     * An element that is {@code null} is a malformed request. Until 1.9.0 it
+     * reached the controller, which failed on it with a 500.
+     */
+    @Test
+    void aBatchWithAnEmptyElementIsRefusedAsMalformed() throws Exception {
+        for (String body : new String[] {"[null]", "[" + json.writeValueAsString(batchOf(1).get(0)) + ",null]"}) {
+            mockMvc.perform(post("/v1/attestation/SE/verify/batch")
+                            .contentType("application/json")
+                            .content(body))
+                    .andExpect(status().is(400));
+        }
+        verify(verificationService, never()).verifyBatch(anyList());
+    }
+
+    /**
      * Elements carry the fields {@code VerificationRequest} marks
      * {@code @NotBlank}, so that the oversized case is rejected by the size
      * ceiling and not incidentally by field validation.
@@ -101,6 +114,8 @@ class VerificationControllerBatchLimitTest {
         List<VerificationRequest> batch = new ArrayList<>(size);
         for (int i = 0; i < size; i++) {
             VerificationRequest request = new VerificationRequest();
+            request.setCustomerOrganisationNumber("5569743098");
+            request.setCustomerSwishNumber("1231015932");
             request.setPublicKey("-----BEGIN PUBLIC KEY-----\nAAAA\n-----END PUBLIC KEY-----");
             request.setHsmVendor("SECUROSYS");
             request.setSupplierIdentifier("55600000" + i);

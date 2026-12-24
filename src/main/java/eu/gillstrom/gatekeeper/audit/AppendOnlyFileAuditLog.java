@@ -1,10 +1,7 @@
 package eu.gillstrom.gatekeeper.audit;
 
-import com.fasterxml.jackson.annotation.JsonInclude;
-import com.fasterxml.jackson.databind.DeserializationFeature;
-import com.fasterxml.jackson.databind.ObjectMapper;
-import com.fasterxml.jackson.databind.SerializationFeature;
-import com.fasterxml.jackson.datatype.jsr310.JavaTimeModule;
+import tools.jackson.databind.MapperFeature;
+import tools.jackson.databind.json.JsonMapper;
 import jakarta.annotation.PostConstruct;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -12,6 +9,7 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Component;
 import eu.gillstrom.gatekeeper.service.GatekeeperKeyDirectory;
+import eu.gillstrom.gatekeeper.signing.SigningAlgorithms;
 import eu.gillstrom.gatekeeper.signing.ReceiptSigner;
 import eu.gillstrom.gatekeeper.timestamp.AuditTimestamping;
 import eu.gillstrom.gatekeeper.timestamp.TimestampAnchorRecord;
@@ -25,7 +23,6 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
-import java.nio.file.StandardOpenOption;
 import java.nio.file.attribute.PosixFilePermission;
 import java.nio.file.attribute.PosixFilePermissions;
 import java.security.MessageDigest;
@@ -119,7 +116,7 @@ public class AppendOnlyFileAuditLog implements AuditLog {
     private final JournalAppender journal;
     private final ReceiptSigner signer;
     private final GatekeeperKeyDirectory keyDirectory;
-    private final ObjectMapper json;
+    private final JsonMapper json;
     private final ReentrantLock appendLock = new ReentrantLock();
 
     /**
@@ -200,30 +197,37 @@ public class AppendOnlyFileAuditLog implements AuditLog {
         this.keyDirectory = keyDirectory;
         this.timestamping = timestamping == null ? AuditTimestamping.off() : timestamping;
         this.integrityCheckIntervalSeconds = integrityCheckIntervalSeconds;
-        @SuppressWarnings("deprecation")
-        ObjectMapper mapper = new ObjectMapper()
-                .registerModule(new JavaTimeModule())
-                .disable(SerializationFeature.WRITE_DATES_AS_TIMESTAMPS)
-                .setSerializationInclusion(JsonInclude.Include.ALWAYS)
-                .disable(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES);
-        this.json = mapper;
+        // Fields in declaration order, as in files written before 1.9.0
+        // (Jackson 3 sorts them alphabetically unless told not to). ISO 8601
+        // dates, null fields written and unknown fields ignored are defaults.
+        this.json = JsonMapper.builder()
+                .disable(MapperFeature.SORT_PROPERTIES_ALPHABETICALLY)
+                .build();
     }
 
     /**
      * Read the existing audit file (if any), validate the chain, populate
-     * the in-memory mirror. Best-effort recovers a corrupt trailing line.
+     * the in-memory mirror. What follows the file's last newline is the
+     * remains of an append that did not complete and is removed. A line that
+     * ends in a newline is an entry whose append was acknowledged
+     * ({@link JournalAppender}): when it cannot be read, the log does not
+     * start, whether or not it is the last line. Until 1.9.0 an unreadable
+     * last line was removed with its newline as well, so damage to the most
+     * recent entry deleted that entry at the next start and left a shorter
+     * chain that verified.
      */
     @PostConstruct
     public void initialise() {
+        // Before the log is read or created: a second process stops here
+        // (1.9.0). Until 1.8.0 two processes could append to the same log,
+        // each extending its own chain.
+        eu.gillstrom.gatekeeper.util.JournalLock.hold(filePath, "gatekeeper.audit.path");
         try {
             if (Files.exists(filePath)) {
                 loadExisting();
             } else {
-                Path parent = filePath.getParent();
-                if (parent != null) {
-                    Files.createDirectories(parent);
-                }
-                // Eager creation so that 0640 permissions are applied even when
+                // JournalLock.hold above has created the directory. Eager
+                // creation so that 0640 permissions are applied even when
                 // the first append has not yet happened.
                 Files.createFile(filePath);
                 applyRestrictivePermissions(filePath);
@@ -236,7 +240,12 @@ public class AppendOnlyFileAuditLog implements AuditLog {
 
     private void loadExisting() throws IOException {
         applyRestrictivePermissions(filePath);
-        List<String> lines = Files.readAllLines(filePath, StandardCharsets.UTF_8);
+        List<String> lines = new ArrayList<>();
+        boolean[] lastLineWhole = {true};
+        journal.forEachLine((number, line, whole) -> {
+            lines.add(line);
+            lastLineWhole[0] = whole;
+        });
         long expectedSeq = 1;
         String expectedPrev = AuditEntry.SENTINEL_PREV_HASH_HEX;
         boolean truncatedTrailer = false;
@@ -250,7 +259,7 @@ public class AppendOnlyFileAuditLog implements AuditLog {
             try {
                 entry = parseLine(line);
             } catch (Exception parseEx) {
-                if (i == lines.size() - 1) {
+                if (i == lines.size() - 1 && !lastLineWhole[0]) {
                     log.warn("AppendOnlyFileAuditLog: trailing line {} is not parseable as JSON. "
                             + "Treating as aborted append (best-effort truncate). cause={}",
                             i + 1, parseEx.toString());
@@ -258,7 +267,10 @@ public class AppendOnlyFileAuditLog implements AuditLog {
                     break;
                 }
                 throw new AuditLogException(
-                        "Audit log corruption at line " + (i + 1) + " of " + filePath.toAbsolutePath(),
+                        "Audit log corruption at line " + (i + 1) + " of " + filePath.toAbsolutePath()
+                                + ": the line ends in a newline, so it is an entry whose append was "
+                                + "acknowledged, and it cannot be read. Refusing to start; see DEPLOYMENT.md, "
+                                + "section 10.",
                         parseEx);
             }
 
@@ -316,24 +328,15 @@ public class AppendOnlyFileAuditLog implements AuditLog {
 
     /**
      * After we detected and skipped a corrupt trailing line, rewrite the
-     * file with only the entries we successfully parsed. Done atomically
-     * via a temp file + replace so a crash mid-rewrite cannot lose data.
+     * file with only the entries we successfully parsed
+     * ({@link JournalAppender#replaceWith}).
      */
     private void rewriteTruncated() throws IOException {
-        Path tmp = filePath.resolveSibling(filePath.getFileName() + ".recover");
         StringBuilder sb = new StringBuilder();
         for (AuditEntry e : entries) {
             sb.append(json.writeValueAsString(e)).append('\n');
         }
-        Files.writeString(tmp, sb.toString(), StandardCharsets.UTF_8,
-                StandardOpenOption.CREATE, StandardOpenOption.TRUNCATE_EXISTING, StandardOpenOption.WRITE);
-        // Atomic move where the FS supports it; fall back to plain replace.
-        try {
-            Files.move(tmp, filePath, java.nio.file.StandardCopyOption.ATOMIC_MOVE,
-                    java.nio.file.StandardCopyOption.REPLACE_EXISTING);
-        } catch (Exception atomicFail) {
-            Files.move(tmp, filePath, java.nio.file.StandardCopyOption.REPLACE_EXISTING);
-        }
+        journal.replaceWith(sb.toString());
         applyRestrictivePermissions(filePath);
     }
 
@@ -877,10 +880,15 @@ public class AppendOnlyFileAuditLog implements AuditLog {
     }
 
     /**
-     * Verify an entry's signature with the signer's algorithm against the
-     * active key and every retired key in turn. An entry passes if any of
-     * them verifies it: entries written before a rotation are signed under
-     * a key that is now retired.
+     * Verify an entry's signature against the active key and every retired
+     * key in turn. An entry passes if any of them verifies it: entries
+     * written before a rotation are signed under a key that is now retired.
+     *
+     * <p>Under each key the entry is checked with the allowed algorithms that
+     * kind of key signs with, the signer's own first
+     * ({@link SigningAlgorithms#forKey}). Until 1.8.0 every key was tried
+     * with the active signer's algorithm only, so after a rotation to another
+     * kind of key no earlier entry verified.</p>
      */
     private boolean verifySignature(AuditEntry e, String algorithm, List<PublicKey> verificationKeys) {
         byte[] sig;
@@ -894,15 +902,17 @@ public class AppendOnlyFileAuditLog implements AuditLog {
         byte[] signedBytes = AuditEntry.canonicalBytesForSignature(e);
         Exception lastFailure = null;
         for (PublicKey key : verificationKeys) {
-            try {
-                Signature verifier = Signature.getInstance(algorithm);
-                verifier.initVerify(key);
-                verifier.update(signedBytes);
-                if (verifier.verify(sig)) {
-                    return true;
+            for (String keyAlgorithm : SigningAlgorithms.forKey(key, algorithm)) {
+                try {
+                    Signature verifier = Signature.getInstance(keyAlgorithm);
+                    verifier.initVerify(key);
+                    verifier.update(signedBytes);
+                    if (verifier.verify(sig)) {
+                        return true;
+                    }
+                } catch (Exception ex) {
+                    lastFailure = ex;
                 }
-            } catch (Exception ex) {
-                lastFailure = ex;
             }
         }
         if (lastFailure != null) {

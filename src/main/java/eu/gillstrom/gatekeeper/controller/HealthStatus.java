@@ -47,6 +47,18 @@ import java.time.Instant;
  *     sequence number of the latest anchor record, absent before the first
  * @param latestTimestampAnchorGenTime {@code anchor} mode only: its
  *     {@code genTime}
+ * @param signingCertificateValidity where the active signing certificate
+ *     stands in its validity period at the time of the request (1.9.0):
+ *     {@code VALID}, {@code EXPIRES_SOON} (thirty days or less left),
+ *     {@code EXPIRED} or {@code NOT_YET_VALID}. Nothing stops on any of
+ *     them: the certificate is trusted by its fingerprint
+ * @param signingCertificateNotAfter the last moment of that period
+ * @param clientCertificateRevocation with mTLS on (1.9.0): whether the
+ *     revocation of client certificates is checked, how many certificates
+ *     are followed, how many of them are known to be revoked and refused,
+ *     how many are without a statement from their issuer at the latest
+ *     attempt (those are let through), and when the latest statement was
+ *     had; absent with mTLS off
  */
 public record HealthStatus(
         boolean auditLogReadable,
@@ -61,13 +73,18 @@ public record HealthStatus(
         @JsonInclude(JsonInclude.Include.NON_NULL) String timestampingMode,
         @JsonInclude(JsonInclude.Include.NON_NULL) Long untimestampedEntries,
         @JsonInclude(JsonInclude.Include.NON_NULL) Long latestTimestampAnchorSequenceNumber,
-        @JsonInclude(JsonInclude.Include.NON_NULL) Instant latestTimestampAnchorGenTime) {
+        @JsonInclude(JsonInclude.Include.NON_NULL) Instant latestTimestampAnchorGenTime,
+        @JsonInclude(JsonInclude.Include.NON_NULL) String signingCertificateValidity,
+        @JsonInclude(JsonInclude.Include.NON_NULL) Instant signingCertificateNotAfter,
+        @JsonInclude(JsonInclude.Include.NON_NULL)
+        eu.gillstrom.gatekeeper.security.revocation.ClientCertificateRevocation.Health
+                clientCertificateRevocation) {
 
     /** The eight fields of the original health record; every optional field absent. */
     public HealthStatus(boolean auditLogReadable, boolean chainIntact, Instant chainCheckedAt,
                         long headSequenceNumber, Instant headTimestamp, long totalEntries,
                         String activeKeyFingerprint, String mode) {
         this(auditLogReadable, chainIntact, chainCheckedAt, headSequenceNumber, headTimestamp, totalEntries,
-                activeKeyFingerprint, mode, null, null, null, null, null);
+                activeKeyFingerprint, mode, null, null, null, null, null, null, null, null);
     }
 }

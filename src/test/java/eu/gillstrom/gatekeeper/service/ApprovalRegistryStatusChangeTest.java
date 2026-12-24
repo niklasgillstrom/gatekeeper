@@ -10,7 +10,6 @@ import org.junit.jupiter.params.provider.ValueSource;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.nio.file.StandardOpenOption;
 import java.util.EnumSet;
 import java.util.Set;
 
@@ -196,29 +195,6 @@ class ApprovalRegistryStatusChangeTest {
         AppendOnlyFileApprovalRegistry second = new AppendOnlyFileApprovalRegistry(journal.toString());
         second.initialise();
         assertThat(second.lookup("OLD").orElseThrow().getStatus()).isEqualTo(RegistryStatus.DECOMMISSIONED);
-    }
-
-    @Test
-    void aStatusChangeLineThatDoesNotFitIsSkippedOnReplay() throws Exception {
-        Path journal = tempDir.resolve("registry.jsonl");
-        ApprovalRegistry registry = open("file");
-        issued(registry, "K");
-        registry.register("PENDING", "n", true, "fp", "5569743098", "Supplier AB", "SECUROSYS", "P", "SE");
-        Files.writeString(journal, String.join("\n",
-                "{\"op\":\"STATUS_CHANGE\",\"verificationId\":\"UNKNOWN\",\"status\":\"REVOKED\"}",
-                "{\"op\":\"STATUS_CHANGE\",\"verificationId\":\"PENDING\",\"status\":\"REVOKED\"}",
-                "{\"op\":\"STATUS_CHANGE\",\"verificationId\":\"K\",\"status\":\"NO_SUCH_STATUS\"}",
-                "{\"op\":\"STATUS_CHANGE\",\"verificationId\":\"K\",\"status\":\"VERIFIED_NOT_ISSUED\"}",
-                "{\"op\":\"STATUS_CHANGE\",\"verificationId\":\"K\",\"status\":\"REVOKED\",\"reason\":\"ok\"}",
-                "{\"op\":\"STATUS_CHANGE\",\"verificationId\":\"K\",\"status\":\"SUPERSEDED\"}",
-                ""), StandardCharsets.UTF_8, StandardOpenOption.APPEND);
-
-        ApprovalRegistry replayed = open("file");
-
-        assertThat(replayed.lookup("PENDING").orElseThrow().getStatus()).isNull();
-        ApprovalRegistry.RegistryEntry k = replayed.lookup("K").orElseThrow();
-        assertThat(k.getStatus()).as("only the one allowed line applies").isEqualTo(RegistryStatus.REVOKED);
-        assertThat(k.getStatusChangeReason()).isEqualTo("ok");
     }
 
     @Test

@@ -46,6 +46,7 @@ import java.util.HexFormat;
 import java.util.List;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
@@ -117,10 +118,12 @@ class CertificateRegisteredOnceTest {
         lifecycle = new KeyLifecycleService(settlement, registry, auditLog, principals, true);
 
         keyPair = TestPki.newRsaKeyPair(2048);
-        certificate = TestPki.endEntity(keyPair, "Signing certificate", issuerCa, issuerKeyPair.getPrivate());
+        certificate = TestPki.customerCertificate(keyPair, issuerCa, issuerKeyPair.getPrivate());
         certificatePem = TestPki.toPem(certificate);
 
         evidence = new VerificationRequest();
+        evidence.setCustomerOrganisationNumber("5569743098");
+        evidence.setCustomerSwishNumber("1231015932");
         evidence.setPublicKey("-----BEGIN PUBLIC KEY-----\n"
                 + Base64.getMimeEncoder().encodeToString(keyPair.getPublic().getEncoded())
                 + "\n-----END PUBLIC KEY-----");
@@ -153,12 +156,20 @@ class CertificateRegisteredOnceTest {
         SecurityContextHolder.getContext().setAuthentication(new TestingAuthenticationToken(principal, "", role));
     }
 
-    /** Steps 3 to 7 by {@code principal}, with the one certificate. */
-    private IssuanceConfirmationResponse verifyAndConfirm(String principal) {
+    /** Steps 3 to 5 by {@code principal}: a verification of the one key. */
+    private VerificationResponse verify(String principal) {
         as(principal, "ROLE_FE");
         VerificationResponse receipt = verification.verify(evidence);
         assertThat(receipt.isCompliant()).isTrue();
+        return receipt;
+    }
+
+    /** Step 7 by {@code principal}, with the one certificate. */
+    private IssuanceConfirmationResponse confirm(String principal, VerificationResponse receipt) {
+        as(principal, "ROLE_FE");
         IssuanceConfirmation confirmation = new IssuanceConfirmation();
+        confirmation.setSwishNumber("1231015932");
+        confirmation.setOrganisationNumber("5569743098");
         confirmation.setVerificationId(receipt.getVerificationId());
         confirmation.setConfirmationNonce(receipt.getConfirmationNonce());
         confirmation.setIssued(true);
@@ -189,18 +200,30 @@ class CertificateRegisteredOnceTest {
         "ROTATED,        SUPERSEDED,     CERT_SUPERSEDED"})
     void repeatingVerificationAndConfirmationDoesNotBringACertificateBack(
             String eventType, RegistryStatus status, String denial) throws Exception {
-        IssuanceConfirmationResponse issued = verifyAndConfirm("FE-1");
+        // Two verifications of the key are open before either is confirmed.
+        VerificationResponse first = verify("FE-1");
+        VerificationResponse stillOpen = verify("FE-1");
+        IssuanceConfirmationResponse issued = confirm("FE-1", first);
         assertThat(issued.getRegistryStatus()).isEqualTo(RegistryStatus.VERIFIED_AND_ISSUED);
         assertThat(settle().getReason()).isEqualTo("OK");
         assertThat(event("NCA-1", "ROLE_SUPERVISOR", eventType).isApplied()).isTrue();
         assertThat(settle().getReason()).isEqualTo(denial);
 
-        IssuanceConfirmationResponse refused = verifyAndConfirm("FE-1");
+        // Since 1.9.0 a new verification of the key is refused outright, whatever
+        // has become of its certificate, and nothing is written for it.
+        long journalBefore = Files.size(journal());
+        as("FE-1", "ROLE_FE");
+        assertThatThrownBy(() -> verification.verify(evidence)).isInstanceOf(KeyAlreadyRegisteredException.class);
+        assertThat(Files.size(journal())).isEqualTo(journalBefore);
+
+        // The verification that was already open does not bring the certificate back either.
+        IssuanceConfirmationResponse refused = confirm("FE-1", stillOpen);
 
         assertThat(refused.getRegistryStatus()).isEqualTo(RegistryStatus.ANOMALY_CERTIFICATE_ALREADY_REGISTERED);
         assertThat(refused.isLoopClosed()).isFalse();
         assertThat(refused.getAnomalies()).singleElement().asString()
-                .startsWith("ANOMALY: The submitted signing certificate is already registered");
+                .startsWith("ANOMALY: The submitted signing certificate, or another certificate for the same "
+                        + "key and Swish number, is already registered");
         Signature receipt = Signature.getInstance(signer.getSignatureAlgorithm());
         receipt.initVerify(signer.getPublicKey());
         receipt.update(ConfirmationCanonicalizer.canonicalize(refused));
@@ -236,10 +259,12 @@ class CertificateRegisteredOnceTest {
 
     @Test
     void aSecondClientCannotTakeACertificatesLifecycleOver() {
-        IssuanceConfirmationResponse issued = verifyAndConfirm("FE-1");
+        VerificationResponse first = verify("FE-1");
+        VerificationResponse byTheOther = verify("FE-2");
+        IssuanceConfirmationResponse issued = confirm("FE-1", first);
         assertThat(issued.getRegistryStatus()).isEqualTo(RegistryStatus.VERIFIED_AND_ISSUED);
 
-        IssuanceConfirmationResponse refused = verifyAndConfirm("FE-2");
+        IssuanceConfirmationResponse refused = confirm("FE-2", byTheOther);
         assertThat(refused.getRegistryStatus()).isEqualTo(RegistryStatus.ANOMALY_CERTIFICATE_ALREADY_REGISTERED);
 
         // The certificate is still the first client's alone to report on.

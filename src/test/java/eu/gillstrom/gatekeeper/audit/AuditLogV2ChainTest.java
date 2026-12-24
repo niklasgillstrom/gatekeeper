@@ -1,9 +1,8 @@
 package eu.gillstrom.gatekeeper.audit;
 
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
-import com.fasterxml.jackson.databind.node.ObjectNode;
-import com.fasterxml.jackson.datatype.jsr310.JavaTimeModule;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectMapper;
+import tools.jackson.databind.node.ObjectNode;
 import eu.gillstrom.gatekeeper.signing.EphemeralReceiptSigner;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -32,7 +31,7 @@ class AuditLogV2ChainTest {
     Path tempDir;
 
     private final EphemeralReceiptSigner signer = new EphemeralReceiptSigner(2048);
-    private final ObjectMapper mapper = new ObjectMapper().registerModule(new JavaTimeModule());
+    private final ObjectMapper mapper = new ObjectMapper();
 
     private static final String KEY_A = "aa:" + "00:".repeat(30) + "01";
     private static final String KEY_B = "bb:" + "00:".repeat(30) + "02";
@@ -94,16 +93,16 @@ class AuditLogV2ChainTest {
                 "VERIFIED_AND_ISSUED", "2.4.0", "true", AuditEntry.SENTINEL_PREV_HASH_HEX)));
 
         JsonNode line = mapper.readTree(Files.readAllLines(file, StandardCharsets.UTF_8).get(0));
-        assertThat(line.get("canonicalVersion").asText()).isEqualTo("v2");
-        assertThat(line.get("keyFingerprintHex").asText()).isEqualTo(KEY_A);
-        assertThat(line.get("certSerialHex").asText()).isEqualTo("1f");
-        assertThat(line.get("certIssuerDn").asText()).isEqualTo("CN=Issuer");
-        assertThat(line.get("hsmVendor").asText()).isEqualTo("Yubico");
-        assertThat(line.get("hsmSerial").asText()).isEqualTo("12345678");
-        assertThat(line.get("registryStatus").asText()).isEqualTo("VERIFIED_AND_ISSUED");
-        assertThat(line.get("hsmFirmwareVersion").asText()).isEqualTo("2.4.0");
-        assertThat(line.get("hsmFipsApprovedMode").asText()).isEqualTo("true");
-        assertThat(line.get("prevKeyEntryHashHex").asText()).isEqualTo(AuditEntry.SENTINEL_PREV_HASH_HEX);
+        assertThat(line.get("canonicalVersion").asString()).isEqualTo("v2");
+        assertThat(line.get("keyFingerprintHex").asString()).isEqualTo(KEY_A);
+        assertThat(line.get("certSerialHex").asString()).isEqualTo("1f");
+        assertThat(line.get("certIssuerDn").asString()).isEqualTo("CN=Issuer");
+        assertThat(line.get("hsmVendor").asString()).isEqualTo("Yubico");
+        assertThat(line.get("hsmSerial").asString()).isEqualTo("12345678");
+        assertThat(line.get("registryStatus").asString()).isEqualTo("VERIFIED_AND_ISSUED");
+        assertThat(line.get("hsmFirmwareVersion").asString()).isEqualTo("2.4.0");
+        assertThat(line.get("hsmFipsApprovedMode").asString()).isEqualTo("true");
+        assertThat(line.get("prevKeyEntryHashHex").asString()).isEqualTo(AuditEntry.SENTINEL_PREV_HASH_HEX);
         assertThat(line.get("timestampTokenBase64").isNull()).isTrue();
 
         AppendOnlyFileAuditLog reloaded = open(file);
@@ -161,7 +160,7 @@ class AuditLogV2ChainTest {
     private Path v1File(String name) throws Exception {
         Path file = tempDir.resolve(name);
         String l1 = v1Line(1, AuditEntry.SENTINEL_PREV_HASH_HEX, "old-1");
-        String h1 = mapper.readTree(l1).get("thisEntryHashHex").asText();
+        String h1 = mapper.readTree(l1).get("thisEntryHashHex").asString();
         String l2 = v1Line(2, h1, "old-2");
         Files.writeString(file, l1 + "\n" + l2 + "\n", StandardCharsets.UTF_8);
         return file;

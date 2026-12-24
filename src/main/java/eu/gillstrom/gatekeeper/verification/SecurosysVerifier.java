@@ -1,5 +1,6 @@
 package eu.gillstrom.gatekeeper.verification;
 
+import eu.gillstrom.gatekeeper.util.LogText;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -279,7 +280,9 @@ public class SecurosysVerifier implements HsmAttestationVerifier {
                     && sensitive && alwaysSensitive && generated);
 
         } catch (Exception e) {
-            log.warn("Securosys attestation verification threw: {}", e.getMessage(), e);
+            // One line and no stack trace: the exception comes from the caller's own input,
+            // and until 1.8.0 every malformed attestation wrote a trace of some forty lines.
+            log.warn("Securosys attestation verification threw: {}", LogText.of(e.getMessage()));
             result.addError("Verification error: " + e.getMessage());
         }
 

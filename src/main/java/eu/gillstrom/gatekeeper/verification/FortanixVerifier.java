@@ -1,7 +1,7 @@
 package eu.gillstrom.gatekeeper.verification;
 
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectMapper;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -214,15 +214,15 @@ public class FortanixVerifier implements HsmAttestationVerifier {
                 result.addError("FORTANIX_STATEMENT_MALFORMED: authority_chain and attestation_statement are required");
                 return result;
             }
-            if (!"x509_certificate".equals(statementNode.path("format").asText())) {
-                result.addError("FORTANIX_STATEMENT_MALFORMED: unsupported format " + statementNode.path("format").asText());
+            if (!"x509_certificate".equals(statementNode.path("format").asString())) {
+                result.addError("FORTANIX_STATEMENT_MALFORMED: unsupported format " + statementNode.path("format").asString());
                 return result;
             }
             List<X509Certificate> chain = new ArrayList<>();
             for (JsonNode c : chainNode) {
-                chain.add(certificate(Base64.getDecoder().decode(c.asText())));
+                chain.add(certificate(Base64.getDecoder().decode(c.asString())));
             }
-            X509Certificate statement = certificate(Base64.getDecoder().decode(statementNode.path("statement").asText()));
+            X509Certificate statement = certificate(Base64.getDecoder().decode(statementNode.path("statement").asString()));
 
             X509Certificate authority = null;
             List<X509Certificate> cas = new ArrayList<>();

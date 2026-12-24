@@ -1,7 +1,7 @@
 package eu.gillstrom.gatekeeper.service;
 
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectMapper;
 import eu.gillstrom.gatekeeper.audit.AppendOnlyFileAuditLog;
 import eu.gillstrom.gatekeeper.audit.MtlsPrincipalResolver;
 import eu.gillstrom.gatekeeper.model.VerificationRequest;
@@ -75,13 +75,15 @@ class AttestationSignatureValidityTest {
     private VerificationRequest securosysRequest(String attestationDataBase64) {
         List<String> chain = new ArrayList<>();
         for (JsonNode pem : fixture.get("attestationCertChain")) {
-            chain.add(pem.asText());
+            chain.add(pem.asString());
         }
         VerificationRequest request = new VerificationRequest();
-        request.setPublicKey(fixture.get("csr").asText());
+        request.setCustomerOrganisationNumber("5569743098");
+        request.setCustomerSwishNumber("1231015932");
+        request.setPublicKey(fixture.get("csr").asString());
         request.setHsmVendor("SECUROSYS");
         request.setAttestationData(attestationDataBase64);
-        request.setAttestationSignature(fixture.get("attestationSignature").asText());
+        request.setAttestationSignature(fixture.get("attestationSignature").asString());
         request.setAttestationCertChain(chain);
         request.setSupplierIdentifier("556000-0000");
         request.setSupplierName("Svensk TL");
@@ -92,7 +94,7 @@ class AttestationSignatureValidityTest {
     @Test
     void genuineSecurosysAttestationSetsEveryArticleBit() {
         VerificationResponse receipt = service.verify(
-                securosysRequest(fixture.get("attestationData").asText()));
+                securosysRequest(fixture.get("attestationData").asString()));
 
         assertThat(receipt.getErrors()).isEmpty();
         assertThat(receipt.isCompliant()).isTrue();
@@ -109,7 +111,7 @@ class AttestationSignatureValidityTest {
     @Test
     void tamperedSecurosysAttestationWithGenuineChainSetsNoArticleBit() {
         String xml = new String(
-                Base64.getDecoder().decode(fixture.get("attestationData").asText()), StandardCharsets.UTF_8);
+                Base64.getDecoder().decode(fixture.get("attestationData").asString()), StandardCharsets.UTF_8);
         String tampered = xml.replace("<label>rsa_4096_sign</label>", "<label>rsa_4096_sigX</label>");
         assertThat(tampered).isNotEqualTo(xml);
 
@@ -141,10 +143,12 @@ class AttestationSignatureValidityTest {
         }
         List<String> chain = new ArrayList<>();
         for (JsonNode pem : yubico.get("attestationCertChain")) {
-            chain.add(pem.asText());
+            chain.add(pem.asString());
         }
         VerificationRequest request = new VerificationRequest();
-        request.setPublicKey(yubico.get("csr").asText());
+        request.setCustomerOrganisationNumber("5569743098");
+        request.setCustomerSwishNumber("1231015932");
+        request.setPublicKey(yubico.get("csr").asString());
         request.setHsmVendor("YUBICO");
         request.setAttestationCertChain(chain);
         request.setSupplierIdentifier("556000-0000");
@@ -174,10 +178,12 @@ class AttestationSignatureValidityTest {
         }
         List<String> chain = new ArrayList<>();
         for (JsonNode pem : yubico.get("attestationCertChain")) {
-            chain.add(pem.asText());
+            chain.add(pem.asString());
         }
         VerificationRequest request = new VerificationRequest();
-        request.setPublicKey(yubico.get("csr").asText());
+        request.setCustomerOrganisationNumber("5569743098");
+        request.setCustomerSwishNumber("1231015932");
+        request.setPublicKey(yubico.get("csr").asString());
         request.setHsmVendor("YUBICO");
         request.setAttestationCertChain(chain);
         request.setSupplierIdentifier("556000-0000");
@@ -206,7 +212,7 @@ class AttestationSignatureValidityTest {
         assertThat(eu.gillstrom.gatekeeper.signing.ReceiptCanonicalizer.canonicalize(receipt)).isEqualTo(signed);
 
         // Other vendors report none of them.
-        VerificationResponse securosys = service.verify(securosysRequest(fixture.get("attestationData").asText()));
+        VerificationResponse securosys = service.verify(securosysRequest(fixture.get("attestationData").asString()));
         assertThat(securosys.isCompliant()).isTrue();
         assertThat(securosys.getHsmFirmwareVersion()).isNull();
         assertThat(securosys.getHsmFipsIndicator()).isNull();
@@ -259,7 +265,7 @@ class AttestationSignatureValidityTest {
     void requiringFipsApprovedModeRefusesEveryOtherVendorsGenuineSample() throws Exception {
         VerificationService required = service(new KeyPolicy("RSA-4096,RSA-2048,EC-secp256r1", true), "fips2.jsonl");
         var cases = List.of(
-                List.of(securosysRequest(fixture.get("attestationData").asText()), "Securosys"),
+                List.of(securosysRequest(fixture.get("attestationData").asString()), "Securosys"),
                 List.of(thalesRequest(), "Thales"),
                 List.of(crypto4aRequest(), "Crypto4A"),
                 List.of(fortanixRequest(), "Fortanix"));
@@ -293,6 +299,8 @@ class AttestationSignatureValidityTest {
         String csr = java.nio.file.Files.readString(dir.resolve("rsa-test.csr"), StandardCharsets.US_ASCII)
                 .replace("NEW CERTIFICATE REQUEST", "CERTIFICATE REQUEST");
         VerificationRequest request = new VerificationRequest();
+        request.setCustomerOrganisationNumber("5569743098");
+        request.setCustomerSwishNumber("1231015932");
         request.setPublicKey(csr);
         request.setHsmVendor("THALES");
         request.setAttestationData(Base64.getEncoder().encodeToString(
@@ -330,6 +338,8 @@ class AttestationSignatureValidityTest {
             }
         }
         VerificationRequest request = new VerificationRequest();
+        request.setCustomerOrganisationNumber("5569743098");
+        request.setCustomerSwishNumber("1231015932");
         request.setPublicKey("-----BEGIN PUBLIC KEY-----\n"
                 + Base64.getMimeEncoder().encodeToString(spki) + "\n-----END PUBLIC KEY-----");
         request.setHsmVendor("CRYPTO4A");
@@ -356,10 +366,12 @@ class AttestationSignatureValidityTest {
         String json = java.nio.file.Files.readString(
                 java.nio.file.Path.of("src/test/resources/vendor-fixtures/fortanix/key_attestation.json"));
         byte[] statement = Base64.getDecoder().decode(new ObjectMapper().readTree(json)
-                .path("attestation_statement").path("statement").asText());
+                .path("attestation_statement").path("statement").asString());
         byte[] spki = ((java.security.cert.X509Certificate) java.security.cert.CertificateFactory.getInstance("X.509")
                 .generateCertificate(new java.io.ByteArrayInputStream(statement))).getPublicKey().getEncoded();
         VerificationRequest request = new VerificationRequest();
+        request.setCustomerOrganisationNumber("5569743098");
+        request.setCustomerSwishNumber("1231015932");
         request.setPublicKey("-----BEGIN PUBLIC KEY-----\n"
                 + Base64.getMimeEncoder().encodeToString(spki) + "\n-----END PUBLIC KEY-----");
         request.setHsmVendor("FORTANIX");
@@ -414,6 +426,8 @@ class AttestationSignatureValidityTest {
     private static VerificationRequest nshieldRequest(String bundle, String publicKeyPem) throws Exception {
         // Entrust's example bundles (src/test/resources/vendor-fixtures/nshield/NOTICE.md).
         VerificationRequest request = new VerificationRequest();
+        request.setCustomerOrganisationNumber("5569743098");
+        request.setCustomerSwishNumber("1231015932");
         request.setPublicKey(publicKeyPem);
         request.setHsmVendor("ENTRUST");
         request.setAttestationData(java.nio.file.Files.readString(

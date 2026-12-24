@@ -70,7 +70,7 @@ class AuditInventoryPopulationTest {
         keyFingerprint = Fingerprints.ofPublicKey(keyKp.getPublic());
         issuerKp = TestPki.newRsaKeyPair(2048);
         issuerCa = TestPki.selfSignedCa(issuerKp, "TEST-ISSUER-CA");
-        issued = TestPki.endEntity(keyKp, "TEST-SIGNING-CERT", issuerCa, issuerKp.getPrivate());
+        issued = TestPki.customerCertificate(keyKp, issuerCa, issuerKp.getPrivate());
         Path bundle = tempDir.resolve("issuer-ca.pem");
         Files.writeString(bundle, TestPki.toPem(issuerCa), StandardCharsets.UTF_8);
 
@@ -100,6 +100,8 @@ class AuditInventoryPopulationTest {
 
     private VerificationRequest request() {
         VerificationRequest request = new VerificationRequest();
+        request.setCustomerOrganisationNumber("5569743098");
+        request.setCustomerSwishNumber("1231015932");
         request.setPublicKey("-----BEGIN PUBLIC KEY-----\n"
                 + Base64.getMimeEncoder().encodeToString(keyKp.getPublic().getEncoded()) + "\n-----END PUBLIC KEY-----");
         request.setHsmVendor("YUBICO");
@@ -111,6 +113,8 @@ class AuditInventoryPopulationTest {
     private IssuanceConfirmation confirmation(VerificationResponse receipt, X509Certificate certificate)
             throws Exception {
         IssuanceConfirmation c = new IssuanceConfirmation();
+        c.setSwishNumber("1231015932");
+        c.setOrganisationNumber("5569743098");
         c.setVerificationId(receipt.getVerificationId());
         c.setConfirmationNonce(receipt.getConfirmationNonce());
         c.setIssued(true);
@@ -216,7 +220,7 @@ class AuditInventoryPopulationTest {
             throws Exception {
         stubYubico(true);
         VerificationResponse receipt = verification.verify(request());
-        X509Certificate otherKeyCert = TestPki.endEntity(TestPki.newRsaKeyPair(2048), "OTHER", issuerCa,
+        X509Certificate otherKeyCert = TestPki.customerCertificate(TestPki.newRsaKeyPair(2048), issuerCa,
                 issuerKp.getPrivate());
 
         verification.confirmIssuance(confirmation(receipt, otherKeyCert), "SE");

@@ -30,7 +30,7 @@ import java.util.Locale;
 @RequestMapping("/v1/attestation")
 @Tag(name = "Key Lifecycle",
      description = "Signed, chained key-lifecycle events for issued signing certificates: "
-         + "SIGNED, ROTATED, REVOKED, DECOMMISSIONED.")
+         + "SIGNED, ROTATED, REVOKED, DECOMMISSIONED, REINSTATED.")
 public class KeyLifecycleController {
 
     private final KeyLifecycleService lifecycleService;
@@ -57,6 +57,10 @@ public class KeyLifecycleController {
             only from VERIFIED_AND_ISSUED, or from SUPERSEDED to REVOKED or
             DECOMMISSIONED. Afterwards the certificate no longer settles.
 
+            eventType REINSTATED {certSerial, issuerDn, reason} (1.9.0) lifts
+            a revocation: a REVOKED entry returns to the status it was revoked
+            from. Accepted from the SUPERVISOR role only.
+
             Every event is appended to the audit log under its own operation
             label.""",
         responses = {
@@ -67,6 +71,8 @@ public class KeyLifecycleController {
                     + "unparseable (MALFORMED_INPUT)"),
             @ApiResponse(responseCode = "404", description = "CERT_NOT_FOUND: no certificate stored at "
                     + "Step 7 for (certSerial, issuerDn) in this jurisdiction that the caller may change"),
+            @ApiResponse(responseCode = "403", description = "SUPERVISOR_REQUIRED: a REINSTATED event "
+                    + "from a caller without the SUPERVISOR role"),
             @ApiResponse(responseCode = "409", description = "TRANSITION_NOT_ALLOWED from the current "
                     + "status, or SUCCESSOR_NOT_FOUND")
         }
@@ -86,6 +92,7 @@ public class KeyLifecycleController {
             case KeyLifecycleService.REASON_OK -> HttpStatus.OK;
             case KeyLifecycleService.REASON_CERT_NOT_FOUND -> HttpStatus.NOT_FOUND;
             case KeyLifecycleService.REASON_MALFORMED_INPUT -> HttpStatus.BAD_REQUEST;
+            case KeyLifecycleService.REASON_SUPERVISOR_REQUIRED -> HttpStatus.FORBIDDEN;
             default -> HttpStatus.CONFLICT;
         };
     }

@@ -18,6 +18,7 @@ import java.nio.file.Files;
 import java.nio.file.OpenOption;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
+import java.nio.file.attribute.PosixFilePermissions;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.function.Consumer;
@@ -42,6 +43,8 @@ class JournalAppenderTest {
     /** Applied to the next channel that is opened, once. */
     private Consumer<RecordingChannel> fault;
     private JournalAppender appender;
+    /** Of the file a replacement is written to, at the moment it is opened. */
+    private String replacementPermissions;
     private ListAppender<ILoggingEvent> log;
 
     @BeforeEach
@@ -60,8 +63,13 @@ class JournalAppenderTest {
     }
 
     private FileChannel open(Path path, OpenOption... options) throws IOException {
-        assertThat(options).containsExactlyInAnyOrder(
-                StandardOpenOption.READ, StandardOpenOption.WRITE, StandardOpenOption.CREATE);
+        if (path.equals(file)) {
+            assertThat(options).containsExactlyInAnyOrder(
+                    StandardOpenOption.READ, StandardOpenOption.WRITE, StandardOpenOption.CREATE);
+        } else {
+            assertThat(options).as("a replacement that is already there").containsExactly(StandardOpenOption.WRITE);
+            replacementPermissions = PosixFilePermissions.toString(Files.getPosixFilePermissions(path));
+        }
         RecordingChannel channel = new RecordingChannel(FileChannel.open(path, options));
         if (fault != null) {
             fault.accept(channel);
@@ -265,5 +273,67 @@ class JournalAppenderTest {
         assertThat(content()).isEqualTo("a\n");
         assertThat(lastChannel().forces).isZero();
         assertThat(lastChannel().truncations).isZero();
+    }
+
+    // ---- reading ------------------------------------------------------------------------------------
+
+    private List<String> read() throws IOException {
+        List<String> lines = new ArrayList<>();
+        appender.forEachLine((number, line, whole) -> lines.add(number + (whole ? ":" : "?") + line));
+        return lines;
+    }
+
+    @Test
+    void theLinesAreReadInOrderWithTheirNumbersAndWhetherTheyAreWhole() throws Exception {
+        assertThat(read()).as("an empty file").isEmpty();
+
+        Files.writeString(file, "a\n\nÅsa\n");
+        assertThat(read()).containsExactly("1:a", "2:", "3:Åsa");
+
+        Files.writeString(file, "a\nb");
+        assertThat(read()).containsExactly("1:a", "2?b");
+    }
+
+    /** "Å" is two bytes in UTF-8, and an append can be cut off between them. */
+    @Test
+    void whatFollowsTheLastNewlineMayEndInsideACharacterButAWholeLineMayNot() throws Exception {
+        Files.write(file, new byte[] {'a', '\n', 'b', (byte) 0xC3});
+        assertThat(read()).containsExactly("1:a", "2?b\uFFFD");
+
+        Files.write(file, new byte[] {'a', '\n', 'b', (byte) 0xC3, '\n'});
+        assertThatThrownBy(this::read).isInstanceOf(IOException.class)
+                .hasMessage(file.toAbsolutePath() + ": line 2 is not UTF-8");
+    }
+
+    // ---- replacing the file --------------------------------------------------------------------------
+
+    @Test
+    void aReplacementIsForcedAndClosedToOthersBeforeItTakesTheName() throws Exception {
+        Files.writeString(file, "a\nfrag");
+
+        appender.replaceWith("a\nÅ\n");
+
+        assertThat(content()).isEqualTo("a\nÅ\n");
+        assertThat(replacementPermissions).isEqualTo("rw-------");
+        assertThat(lastChannel().forces).isEqualTo(1);
+        assertThat(lastChannel().isOpen()).isFalse();
+        assertThat(dir).isDirectoryContaining(p -> p.equals(file));
+        try (var files = Files.list(dir)) {
+            assertThat(files).as("nothing is left beside it").containsExactly(file);
+        }
+    }
+
+    @Test
+    void aReplacementThatFailsLeavesTheFileAsItWasAndNothingBesideIt() throws Exception {
+        Files.writeString(file, "a\nfrag");
+        IOException disk = new IOException("No space left on device");
+        fault = channel -> channel.failWrite = disk;
+
+        assertThatThrownBy(() -> appender.replaceWith("a\n")).isSameAs(disk);
+
+        assertThat(content()).isEqualTo("a\nfrag");
+        try (var files = Files.list(dir)) {
+            assertThat(files).containsExactly(file);
+        }
     }
 }

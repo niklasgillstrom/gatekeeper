@@ -1,8 +1,7 @@
 package eu.gillstrom.gatekeeper.controller;
 
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
-import com.fasterxml.jackson.datatype.jsr310.JavaTimeModule;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectMapper;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -16,6 +15,7 @@ import eu.gillstrom.gatekeeper.service.GatekeeperKeyDirectory;
 import eu.gillstrom.gatekeeper.signing.EphemeralReceiptSigner;
 
 import java.io.ByteArrayInputStream;
+import java.net.URI;
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
@@ -65,7 +65,6 @@ class AuditControllerTest {
         AuditController controller = new AuditController(auditLog, signer, keyDirectory);
         mockMvc = MockMvcBuilders.standaloneSetup(controller).build();
         json = new ObjectMapper();
-        json.registerModule(new JavaTimeModule());
     }
 
     private AuditEntry append(String principal, String op, String verifId, boolean compliant) throws Exception {
@@ -85,7 +84,7 @@ class AuditControllerTest {
         MvcResult result = mockMvc.perform(get("/v1/audit/witness/v-find-2")).andReturn();
         assertThat(result.getResponse().getStatus()).isEqualTo(200);
         JsonNode body = json.readTree(result.getResponse().getContentAsString());
-        assertThat(body.get("verificationId").asText()).isEqualTo("v-find-2");
+        assertThat(body.get("verificationId").asString()).isEqualTo("v-find-2");
         assertThat(body.get("sequenceNumber").asLong()).isEqualTo(target.sequenceNumber());
         assertThat(body.get("compliant").asBoolean()).isFalse();
     }
@@ -115,7 +114,7 @@ class AuditControllerTest {
         assertThat(result.getResponse().getStatus()).isEqualTo(200);
         JsonNode body = json.readTree(result.getResponse().getContentAsString());
         List<String> ids = new ArrayList<>();
-        body.forEach(n -> ids.add(n.get("verificationId").asText()));
+        body.forEach(n -> ids.add(n.get("verificationId").asString()));
         assertThat(ids).contains("vr-1", "vr-2", "vr-3");
 
         // Window that ends before any entry returns empty.
@@ -147,11 +146,11 @@ class AuditControllerTest {
         append("CN=swish,O=GetSwish", "VERIFY", "ve-3", false);
 
         String encoded = URLEncoder.encode("CN=swish,O=GetSwish", StandardCharsets.UTF_8);
-        MvcResult result = mockMvc.perform(get("/v1/audit/entity/" + encoded)).andReturn();
+        MvcResult result = mockMvc.perform(get(URI.create("/v1/audit/entity/" + encoded))).andReturn();
         assertThat(result.getResponse().getStatus()).isEqualTo(200);
         JsonNode body = json.readTree(result.getResponse().getContentAsString());
         assertThat(body.size()).isEqualTo(3);
-        body.forEach(n -> assertThat(n.get("mtlsClientPrincipal").asText())
+        body.forEach(n -> assertThat(n.get("mtlsClientPrincipal").asString())
                 .isEqualTo("CN=swish,O=GetSwish"));
     }
 
@@ -172,9 +171,9 @@ class AuditControllerTest {
         assertThat(result.getResponse().getStatus()).isEqualTo(200);
 
         JsonNode body = json.readTree(result.getResponse().getContentAsString());
-        assertThat(body.get("inspectionId").asText()).isEqualTo("INSPECTION-2026-001");
+        assertThat(body.get("inspectionId").asString()).isEqualTo("INSPECTION-2026-001");
         assertThat(body.get("entryCount").asLong()).isEqualTo(3L);
-        assertThat(body.get("signingKeyFingerprintHex").asText())
+        assertThat(body.get("signingKeyFingerprintHex").asString())
                 .isEqualTo(keyDirectory.activeFingerprintHex());
 
         // Reconstruct the canonical bytes and verify the signature.
@@ -183,17 +182,17 @@ class AuditControllerTest {
         exportedEntries.add(e2);
         exportedEntries.add(e3);
 
-        Instant generatedAt = Instant.parse(body.get("generatedAt").asText());
+        Instant generatedAt = Instant.parse(body.get("generatedAt").asString());
         byte[] canonical = AuditExport.canonicalBytesForSignature(
                 "INSPECTION-2026-001",
                 generatedAt,
                 from, to,
                 3,
                 exportedEntries,
-                body.get("chainHeadHashAtExport").asText(),
-                body.get("signingKeyFingerprintHex").asText());
+                body.get("chainHeadHashAtExport").asString(),
+                body.get("signingKeyFingerprintHex").asString());
 
-        byte[] sig = Base64.getDecoder().decode(body.get("exportSignatureBase64").asText());
+        byte[] sig = Base64.getDecoder().decode(body.get("exportSignatureBase64").asString());
         String pem = keyDirectory.activeKeys().get(0).certificatePem();
         CertificateFactory cf = CertificateFactory.getInstance("X.509");
         X509Certificate cert = (X509Certificate) cf.generateCertificate(
@@ -219,7 +218,7 @@ class AuditControllerTest {
                 .andReturn();
         assertThat(result.getResponse().getStatus()).isEqualTo(200);
         JsonNode body = json.readTree(result.getResponse().getContentAsString());
-        assertThat(body.get("inspectionId").asText()).isNotBlank();
+        assertThat(body.get("inspectionId").asString()).isNotBlank();
     }
 
     private static String base64Sha256(String s) throws Exception {
@@ -253,5 +252,18 @@ class AuditControllerTest {
                 "head", null), StandardCharsets.UTF_8);
 
         assertThat(bytes).isEqualTo("v1|a%7Cb%25|" + t + "|" + t + "|" + t + "|0|head|");
+    }
+
+    /** Until 1.8.0 the principal was decoded twice: a '+' became a space, and a '%' an error. */
+    @Test
+    void aPrincipalWithAPlusOrAPercentSignIsFound() throws Exception {
+        append("Bank+Partner 100%", "VERIFY", "ve-plus", true);
+
+        MvcResult result = mockMvc.perform(get(URI.create("/v1/audit/entity/Bank%2BPartner%20100%25"))).andReturn();
+
+        assertThat(result.getResponse().getStatus()).isEqualTo(200);
+        JsonNode body = json.readTree(result.getResponse().getContentAsString());
+        assertThat(body.size()).isEqualTo(1);
+        assertThat(body.get(0).get("verificationId").asString()).isEqualTo("ve-plus");
     }
 }

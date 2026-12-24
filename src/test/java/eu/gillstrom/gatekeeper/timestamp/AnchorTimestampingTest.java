@@ -1,9 +1,8 @@
 package eu.gillstrom.gatekeeper.timestamp;
 
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
-import com.fasterxml.jackson.databind.node.ObjectNode;
-import com.fasterxml.jackson.datatype.jsr310.JavaTimeModule;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectMapper;
+import tools.jackson.databind.node.ObjectNode;
 import eu.gillstrom.gatekeeper.audit.AppendOnlyFileAuditLog;
 import eu.gillstrom.gatekeeper.audit.AuditAppendRequest;
 import eu.gillstrom.gatekeeper.audit.AuditEntry;
@@ -41,7 +40,7 @@ class AnchorTimestampingTest {
 
     private static TestTsa tsa;
     private final EphemeralReceiptSigner signer = new EphemeralReceiptSigner(2048);
-    private final ObjectMapper mapper = new ObjectMapper().registerModule(new JavaTimeModule());
+    private final ObjectMapper mapper = new ObjectMapper();
 
     @BeforeAll
     static void startTsa() throws Exception {
@@ -89,8 +88,8 @@ class AnchorTimestampingTest {
         assertThat(lines).hasSize(2);
         JsonNode line = mapper.readTree(lines.get(0));
         assertThat(line.get("headSequenceNumber").asLong()).isEqualTo(2);
-        assertThat(line.get("headHashHex").asText()).isEqualTo(head.thisEntryHashHex());
-        assertThat(line.get("tokenBase64").asText()).isEqualTo(first.tokenBase64());
+        assertThat(line.get("headHashHex").asString()).isEqualTo(head.thisEntryHashHex());
+        assertThat(line.get("tokenBase64").asString()).isEqualTo(first.tokenBase64());
         assertThat(line.has("genTime")).isTrue();
         assertThat(PosixFilePermissions.toString(Files.getPosixFilePermissions(s.anchorFile()))).isEqualTo("rw-r-----");
 
@@ -194,13 +193,13 @@ class AnchorTimestampingTest {
                 .getContentAsString());
         assertThat(anchor.get("headSequenceNumber").asLong()).isEqualTo(3);
         assertThat(anchor.get("latestTimestamp").get("headSequenceNumber").asLong()).isEqualTo(2);
-        assertThat(anchor.get("latestTimestamp").get("tokenBase64").asText()).isEqualTo(a2.tokenBase64());
+        assertThat(anchor.get("latestTimestamp").get("tokenBase64").asString()).isEqualTo(a2.tokenBase64());
 
         JsonNode list = mapper.readTree(mvc.perform(get("/v1/gatekeeper/anchor/timestamps")).andReturn()
                 .getResponse().getContentAsString());
-        assertThat(list.get("timestampingMode").asText()).isEqualTo("anchor");
+        assertThat(list.get("timestampingMode").asString()).isEqualTo("anchor");
         assertThat(list.get("total").asLong()).isEqualTo(2);
-        assertThat(list.get("records").get(0).get("headHashHex").asText()).isEqualTo(a1.headHashHex());
+        assertThat(list.get("records").get(0).get("headHashHex").asString()).isEqualTo(a1.headHashHex());
 
         JsonNode page = mapper.readTree(mvc.perform(get("/v1/gatekeeper/anchor/timestamps")
                 .param("offset", "1").param("limit", "5")).andReturn().getResponse().getContentAsString());
@@ -217,7 +216,7 @@ class AnchorTimestampingTest {
 
         JsonNode health = mapper.readTree(mvc.perform(get("/v1/gatekeeper/health")).andReturn().getResponse()
                 .getContentAsString());
-        assertThat(health.get("timestampingMode").asText()).isEqualTo("anchor");
+        assertThat(health.get("timestampingMode").asString()).isEqualTo("anchor");
         assertThat(health.get("latestTimestampAnchorSequenceNumber").asLong()).isEqualTo(2);
         assertThat(health.has("latestTimestampAnchorGenTime")).isTrue();
         assertThat(health.has("untimestampedEntries")).as("entry mode only").isFalse();

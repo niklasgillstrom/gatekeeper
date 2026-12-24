@@ -1,7 +1,7 @@
 package eu.gillstrom.gatekeeper.verification;
 
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectMapper;
 import eu.gillstrom.gatekeeper.model.HsmVendor;
 import eu.gillstrom.gatekeeper.testsupport.TestPki;
 import org.bouncycastle.asn1.ASN1Encodable;
@@ -108,13 +108,13 @@ class YubicoVerifierMutationTest {
         }
         realChainPem = new ArrayList<>();
         for (JsonNode pem : fixture.get("attestationCertChain")) {
-            realChainPem.add(pem.asText());
+            realChainPem.add(pem.asString());
         }
         realChain = new X509Certificate[realChainPem.size()];
         for (int i = 0; i < realChain.length; i++) {
             realChain[i] = parse(realChainPem.get(i));
         }
-        try (PEMParser parser = new PEMParser(new StringReader(fixture.get("csr").asText()))) {
+        try (PEMParser parser = new PEMParser(new StringReader(fixture.get("csr").asString()))) {
             PKCS10CertificationRequest csr = (PKCS10CertificationRequest) parser.readObject();
             realCsrKey = KeyFactory.getInstance("RSA")
                     .generatePublic(new X509EncodedKeySpec(csr.getSubjectPublicKeyInfo().getEncoded()));

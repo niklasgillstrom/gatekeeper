@@ -1,7 +1,7 @@
 package eu.gillstrom.gatekeeper.service;
 
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectMapper;
 import eu.gillstrom.gatekeeper.audit.AppendOnlyFileAuditLog;
 import eu.gillstrom.gatekeeper.audit.MtlsPrincipalResolver;
 import eu.gillstrom.gatekeeper.model.VerificationRequest;
@@ -81,13 +81,13 @@ class PartiesRecordedTest {
     private VerificationRequest request(boolean viaSupplier) {
         List<String> chain = new ArrayList<>();
         for (JsonNode pem : fixture.get("attestationCertChain")) {
-            chain.add(pem.asText());
+            chain.add(pem.asString());
         }
         VerificationRequest r = new VerificationRequest();
-        r.setPublicKey(fixture.get("csr").asText());
+        r.setPublicKey(fixture.get("csr").asString());
         r.setHsmVendor("SECUROSYS");
-        r.setAttestationData(fixture.get("attestationData").asText());
-        r.setAttestationSignature(fixture.get("attestationSignature").asText());
+        r.setAttestationData(fixture.get("attestationData").asString());
+        r.setAttestationSignature(fixture.get("attestationSignature").asString());
         r.setAttestationCertChain(chain);
         r.setCustomerOrganisationNumber(CUSTOMER_ORG);
         r.setCustomerSwishNumber(CUSTOMER_SWISH);
@@ -189,10 +189,10 @@ class PartiesRecordedTest {
 
         VerificationRequest kept = registry.lookup(receipt.getVerificationId()).orElseThrow().getSubmission();
         assertThat(kept).isNotNull();
-        assertThat(kept.getAttestationData()).isEqualTo(fixture.get("attestationData").asText());
-        assertThat(kept.getAttestationSignature()).isEqualTo(fixture.get("attestationSignature").asText());
+        assertThat(kept.getAttestationData()).isEqualTo(fixture.get("attestationData").asString());
+        assertThat(kept.getAttestationSignature()).isEqualTo(fixture.get("attestationSignature").asString());
         assertThat(kept.getAttestationCertChain()).hasSize(fixture.get("attestationCertChain").size());
-        assertThat(kept.getPublicKey()).isEqualTo(fixture.get("csr").asText());
+        assertThat(kept.getPublicKey()).isEqualTo(fixture.get("csr").asString());
         // What is kept is what was verified: its digest is the audit entry's.
         assertThat(VerificationService.requestDigestBase64(kept))
                 .isEqualTo(auditLog.findByVerificationId(receipt.getVerificationId()).orElseThrow()

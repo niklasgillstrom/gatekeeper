@@ -1,5 +1,6 @@
 package eu.gillstrom.gatekeeper.timestamp;
 
+import eu.gillstrom.gatekeeper.util.BoundedExchange;
 import org.bouncycastle.asn1.ASN1ObjectIdentifier;
 import org.bouncycastle.asn1.cmp.PKIStatus;
 import org.bouncycastle.tsp.TSPAlgorithms;
@@ -9,15 +10,14 @@ import org.bouncycastle.tsp.TimeStampRequestGenerator;
 import org.bouncycastle.tsp.TimeStampResponse;
 import org.bouncycastle.tsp.TimeStampToken;
 
-import java.io.ByteArrayOutputStream;
 import java.io.IOException;
-import java.io.InputStream;
-import java.io.OutputStream;
 import java.math.BigInteger;
-import java.net.HttpURLConnection;
 import java.net.URI;
-import java.net.URL;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
 import java.security.SecureRandom;
+import java.time.Duration;
 import java.util.Objects;
 
 /**
@@ -34,9 +34,12 @@ import java.util.Objects;
  * The token's signature and certificate chain are not checked here; the
  * caller does that with {@link TimestampTokenVerifier}.</p>
  *
- * <p>Connect and read timeouts bound how long a single request can take.
- * The response body is read up to {@link #MAX_RESPONSE_BYTES}; a TSA that
- * sends more is treated as failing. Redirects are not followed.</p>
+ * <p>The read timeout bounds the whole exchange, from connecting to the last
+ * byte of the answer ({@link BoundedExchange}). Until 1.8.0 it bounded each
+ * read separately, so a TSA that sent one byte at a time could hold the call,
+ * and in {@code entry} mode every audited request behind it, for as long as
+ * it chose. The response body is read up to {@link #MAX_RESPONSE_BYTES}; a
+ * TSA that sends more is treated as failing. Redirects are not followed.</p>
  */
 public final class HttpTsaClient implements TsaClient {
 
@@ -45,50 +48,42 @@ public final class HttpTsaClient implements TsaClient {
 
     private static final SecureRandom NONCE_RANDOM = new SecureRandom();
 
-    /** Opens the connection for one request; tests substitute one that records how it is set up. */
-    @FunctionalInterface
-    interface ConnectionOpener {
-        HttpURLConnection open(URL url) throws IOException;
-    }
-
-    private final URL url;
+    private final URI uri;
     private final ASN1ObjectIdentifier policyOid;
-    private final int connectTimeoutMillis;
-    private final int readTimeoutMillis;
-    private final ConnectionOpener opener;
+    private final Duration readTimeout;
+    private final HttpClient http;
 
     /**
      * @param tsaUrl {@code http} or {@code https} URL of the TSA
      * @param policyOid requested TSA policy, or {@code null} for the TSA default
-     * @param connectTimeoutMillis connect timeout, &gt; 0
-     * @param readTimeoutMillis read timeout, &gt; 0
+     * @param connectTimeoutMillis time to connect, &gt; 0
+     * @param readTimeoutMillis time for the whole exchange, connecting included, &gt; 0
      */
     public HttpTsaClient(String tsaUrl, String policyOid, int connectTimeoutMillis, int readTimeoutMillis) {
-        this(tsaUrl, policyOid, connectTimeoutMillis, readTimeoutMillis, u -> (HttpURLConnection) u.openConnection());
-    }
-
-    HttpTsaClient(String tsaUrl, String policyOid, int connectTimeoutMillis, int readTimeoutMillis,
-                  ConnectionOpener opener) {
-        this.opener = Objects.requireNonNull(opener, "opener");
         Objects.requireNonNull(tsaUrl, "tsaUrl");
-        try {
-            URI uri = URI.create(tsaUrl.trim());
-            String scheme = uri.getScheme();
-            if (!"http".equalsIgnoreCase(scheme) && !"https".equalsIgnoreCase(scheme)) {
-                throw new IllegalArgumentException("TSA URL must be http or https: " + tsaUrl);
-            }
-            this.url = uri.toURL();
-        } catch (IllegalArgumentException e) {
-            throw e;
-        } catch (Exception e) {
-            throw new IllegalArgumentException("Invalid TSA URL: " + tsaUrl, e);
+        this.uri = URI.create(tsaUrl.trim());
+        String scheme = uri.getScheme();
+        if (!"http".equalsIgnoreCase(scheme) && !"https".equalsIgnoreCase(scheme)) {
+            throw new IllegalArgumentException("TSA URL must be http or https: " + tsaUrl);
+        }
+        if (uri.getHost() == null) {
+            throw new IllegalArgumentException("TSA URL names no host: " + tsaUrl);
         }
         this.policyOid = policyOid == null || policyOid.isBlank() ? null : new ASN1ObjectIdentifier(policyOid.trim());
         if (connectTimeoutMillis <= 0 || readTimeoutMillis <= 0) {
             throw new IllegalArgumentException("TSA timeouts must be > 0");
         }
-        this.connectTimeoutMillis = connectTimeoutMillis;
-        this.readTimeoutMillis = readTimeoutMillis;
+        this.readTimeout = Duration.ofMillis(readTimeoutMillis);
+        this.http = HttpClient.newBuilder()
+                .version(HttpClient.Version.HTTP_1_1)
+                .followRedirects(HttpClient.Redirect.NEVER)
+                .connectTimeout(Duration.ofMillis(connectTimeoutMillis))
+                .build();
+    }
+
+    /** The client the requests are sent with; for tests. */
+    HttpClient http() {
+        return http;
     }
 
     @Override
@@ -103,34 +98,16 @@ public final class HttpTsaClient implements TsaClient {
         }
         BigInteger nonce = new BigInteger(64, NONCE_RANDOM);
         TimeStampRequest request = generator.generate(TSPAlgorithms.SHA256, sha256Imprint, nonce);
-        byte[] body = request.getEncoded();
 
-        HttpURLConnection connection = opener.open(url);
-        try {
-            connection.setConnectTimeout(connectTimeoutMillis);
-            connection.setReadTimeout(readTimeoutMillis);
-            connection.setInstanceFollowRedirects(false);
-            connection.setUseCaches(false);
-            connection.setDoOutput(true);
-            connection.setRequestMethod("POST");
-            connection.setRequestProperty("Content-Type", "application/timestamp-query");
-            connection.setRequestProperty("Accept", "application/timestamp-reply");
-            connection.setFixedLengthStreamingMode(body.length);
-            try (OutputStream out = connection.getOutputStream()) {
-                out.write(body);
-            }
-            int status = connection.getResponseCode();
-            if (status != HttpURLConnection.HTTP_OK) {
-                throw new IOException("TSA " + url + " answered HTTP " + status);
-            }
-            byte[] responseBytes;
-            try (InputStream in = connection.getInputStream()) {
-                responseBytes = readBounded(in);
-            }
-            return tokenFrom(request, responseBytes);
-        } finally {
-            connection.disconnect();
+        HttpResponse<byte[]> response = BoundedExchange.send(http, HttpRequest.newBuilder(uri)
+                .header("Content-Type", "application/timestamp-query")
+                .header("Accept", "application/timestamp-reply")
+                .POST(HttpRequest.BodyPublishers.ofByteArray(request.getEncoded()))
+                .build(), MAX_RESPONSE_BYTES, readTimeout);
+        if (response.statusCode() != 200) {
+            throw new IOException("TSA " + uri + " answered HTTP " + response.statusCode());
         }
+        return tokenFrom(request, response.body());
     }
 
     /**
@@ -156,20 +133,5 @@ public final class HttpTsaClient implements TsaClient {
         } catch (IllegalArgumentException | ClassCastException e) {
             throw new IOException("TSA response could not be parsed: " + e.getMessage(), e);
         }
-    }
-
-    private static byte[] readBounded(InputStream in) throws IOException {
-        ByteArrayOutputStream out = new ByteArrayOutputStream(4096);
-        byte[] buffer = new byte[8192];
-        int total = 0;
-        int n;
-        while ((n = in.read(buffer)) != -1) {
-            total += n;
-            if (total > MAX_RESPONSE_BYTES) {
-                throw new IOException("TSA response exceeds " + MAX_RESPONSE_BYTES + " bytes");
-            }
-            out.write(buffer, 0, n);
-        }
-        return out.toByteArray();
     }
 }

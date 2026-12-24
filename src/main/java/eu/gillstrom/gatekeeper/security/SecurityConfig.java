@@ -1,5 +1,7 @@
 package eu.gillstrom.gatekeeper.security;
 
+import eu.gillstrom.gatekeeper.security.revocation.ClientCertificateRevocation;
+import eu.gillstrom.gatekeeper.security.revocation.ClientCertificateRevocationFilter;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Value;
@@ -105,7 +107,8 @@ public class SecurityConfig {
                                                @Value("${gatekeeper.security.mtls.principal-attribute:CN}")
                                                String principalAttribute,
                                                @Value("${gatekeeper.security.mtls.principal-regex:#{null}}")
-                                               String legacyPrincipalRegex) throws Exception {
+                                               String legacyPrincipalRegex,
+                                               ClientCertificateRevocation revocation) throws Exception {
         if (legacyPrincipalRegex != null) {
             // Refuse rather than silently ignore: a deployment that set the
             // regex to SERIALNUMBER would otherwise fall back to CN.
@@ -122,6 +125,9 @@ public class SecurityConfig {
         http
             .csrf(csrf -> csrf.disable())
             .sessionManagement(s -> s.sessionCreationPolicy(SessionCreationPolicy.STATELESS))
+            // A client certificate its issuer has revoked is refused here,
+            // after it has been authenticated and before any endpoint (1.9.0).
+            .addFilterAfter(new ClientCertificateRevocationFilter(revocation), X509AuthenticationFilter.class)
             .authorizeHttpRequests(auth -> auth
                 // Public — must remain reachable without a client cert
                 // because relying parties (including the FE itself, after

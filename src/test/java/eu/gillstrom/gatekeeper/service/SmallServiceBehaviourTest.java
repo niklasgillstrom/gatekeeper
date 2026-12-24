@@ -59,36 +59,6 @@ class SmallServiceBehaviourTest {
     }
 
     @Test
-    void replayCountsRegistersConfirmsAndSkippedLines() throws Exception {
-        Path journal = tempDir.resolve("replay.jsonl");
-        AppendOnlyFileApprovalRegistry first = new AppendOnlyFileApprovalRegistry(journal.toString());
-        first.initialise();
-        first.register("A", "nonce-A", true, "fp-a", "5569743098", "Supplier AB", "SECUROSYS", "Primus HSM", "SE");
-        first.register("B", "nonce-B", true, "fp-b", "5569743098", "Supplier AB", "SECUROSYS", "Primus HSM", "SE");
-        first.confirm("A", "nonce-A", true, "fp-a", true);
-        Files.writeString(journal, String.join("\n",
-                "{\"op\":\"CONFIRM\",\"verificationId\":\"UNKNOWN\",\"issued\":true}",
-                "{\"op\":\"SOMETHING_ELSE\"}",
-                "not json",
-                "",
-                ""), StandardCharsets.UTF_8, StandardOpenOption.APPEND);
-
-        ListAppender<ILoggingEvent> appender = capture(AppendOnlyFileApprovalRegistry.class);
-        try {
-            AppendOnlyFileApprovalRegistry replayed = new AppendOnlyFileApprovalRegistry(journal.toString());
-            replayed.initialise();
-
-            assertThat(appender.list).anySatisfy(e -> assertThat(e.getFormattedMessage())
-                    .startsWith("AppendOnlyFileApprovalRegistry initialised: replayed 2 REGISTER + 1 CONFIRM ops")
-                    .endsWith("(2 entries in index, 3 skipped)"));
-            assertThat(replayed.lookup("A").orElseThrow().getStatus()).isNotNull();
-            assertThat(replayed.lookup("B").orElseThrow().getStatus()).isNull();
-        } finally {
-            release(AppendOnlyFileApprovalRegistry.class, appender);
-        }
-    }
-
-    @Test
     void theDefaultRegisterOverloadsDelegateWithEveryArgument() {
         ApprovalRegistry registry = mock(ApprovalRegistry.class, withSettings().defaultAnswer(CALLS_REAL_METHODS));
         RegistryEntry entry = RegistryEntry.builder().verificationId("V").build();

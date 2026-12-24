@@ -7,6 +7,8 @@ import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Component;
+import eu.gillstrom.gatekeeper.util.CertificateValidity;
+import eu.gillstrom.gatekeeper.signing.EphemeralReceiptSigner;
 import eu.gillstrom.gatekeeper.signing.KeyAttestation;
 import eu.gillstrom.gatekeeper.signing.ReceiptSigner;
 import eu.gillstrom.gatekeeper.signing.SigningKeyAttestation;
@@ -93,6 +95,7 @@ public class GatekeeperKeyDirectory {
             directory.add(activeEntry);
             log.info("GatekeeperKeyDirectory: active signing key registered: keyId={}, fingerprint={}, validUntil={}",
                     activeEntry.keyId(), activeEntry.publicKeyFingerprintHex(), activeEntry.validTo());
+            warnOfValidity(activeCertificateValidity(Instant.now()));
         } catch (Exception e) {
             throw new IllegalStateException("Failed to register active gatekeeper signing key", e);
         }
@@ -117,6 +120,34 @@ public class GatekeeperKeyDirectory {
                 }
             }
         }
+    }
+
+    /**
+     * Where the active signing certificate stands in its validity period at
+     * {@code now} (1.9.0); see {@link CertificateValidity}.
+     */
+    public CertificateValidity activeCertificateValidity(Instant now) {
+        return CertificateValidity.of(activeEntry.validFrom(), activeEntry.validTo(), now);
+    }
+
+    /** The last moment of the active signing certificate's validity period. */
+    public Instant activeCertificateNotAfter() {
+        return activeEntry.validTo();
+    }
+
+    /**
+     * Say so at start when the active signing certificate is not plainly
+     * valid. Nothing is stopped. The ephemeral signer is left out: its
+     * certificate is made at start, for a day, and gone at stop.
+     */
+    private void warnOfValidity(CertificateValidity validity) {
+        if (validity == CertificateValidity.VALID || activeSigner instanceof EphemeralReceiptSigner) {
+            return;
+        }
+        log.warn("GatekeeperKeyDirectory: the active signing certificate is {} (valid from {} until {}). "
+                + "Receipts and verdicts are still signed, and hsm and railgate trust the certificate by "
+                + "its fingerprint, not by its dates. Replace the certificate and give them the new one.",
+                validity, activeEntry.validFrom(), activeEntry.validTo());
     }
 
     /**

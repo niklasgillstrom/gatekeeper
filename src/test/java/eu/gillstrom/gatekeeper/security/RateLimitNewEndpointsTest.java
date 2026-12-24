@@ -67,14 +67,18 @@ class RateLimitNewEndpointsTest {
     void theRegistrationCoversEveryNewEndpoint() throws Exception {
         RateLimitInterceptor interceptor = oneTokenEach();
         InterceptorRegistry registry = new InterceptorRegistry();
-        new RateLimitConfig(interceptor).addInterceptors(registry);
+        CountryCodeInterceptor countryCodes = new CountryCodeInterceptor(List.of("SE"));
+        new RateLimitConfig(interceptor, countryCodes).addInterceptors(registry);
         Method getInterceptors = InterceptorRegistry.class.getDeclaredMethod("getInterceptors");
         getInterceptors.setAccessible(true);
         @SuppressWarnings("unchecked")
         List<Object> registered = (List<Object>) getInterceptors.invoke(registry);
-        assertThat(registered).hasSize(1);
+        assertThat(registered).hasSize(2);
         MappedInterceptor mapped = (MappedInterceptor) registered.get(0);
         assertThat(mapped.getInterceptor()).isSameAs((HandlerInterceptor) interceptor);
+        assertThat(((MappedInterceptor) registered.get(1)).getInterceptor())
+                .as("the country code is checked after the rate limit")
+                .isSameAs((HandlerInterceptor) countryCodes);
 
         for (String[] p : PATHS) {
             MockHttpServletRequest request = new MockHttpServletRequest(p[0], p[1]);

@@ -66,7 +66,14 @@ final class LocalIssuerCa {
         return Pem.certificate(Files.readString(certificatePem, StandardCharsets.UTF_8));
     }
 
-    X509Certificate issue(String name, String csrPem) throws Exception {
+    /**
+     * @param organisationNumber the certificate's {@code O}
+     * @param swishNumber the certificate's {@code CN}: a Swish customer
+     *     certificate is issued as C=SE, O=organisation number, CN=Swish
+     *     number, and gatekeeper 1.9.0 compares the two with the verification
+     */
+    X509Certificate issue(String name, String csrPem, String organisationNumber, String swishNumber)
+            throws Exception {
         Path csr = dir.resolve(name + ".csr");
         Path leaf = dir.resolve(name + "-leaf.pem");
         Files.writeString(csr, csrPem, StandardCharsets.US_ASCII);
@@ -78,6 +85,7 @@ final class LocalIssuerCa {
                 "-alias", ALIAS,
                 "-infile", csr.toString(),
                 "-outfile", leaf.toString(),
+                "-dname", "CN=" + swishNumber + ",O=" + organisationNumber + ",C=SE",
                 "-validity", "1",
                 "-ext", "bc:c=ca:false",
                 "-ext", "ku:c=digitalSignature,nonRepudiation");

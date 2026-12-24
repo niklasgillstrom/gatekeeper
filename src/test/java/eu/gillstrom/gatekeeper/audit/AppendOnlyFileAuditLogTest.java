@@ -1,8 +1,7 @@
 package eu.gillstrom.gatekeeper.audit;
 
-import com.fasterxml.jackson.databind.ObjectMapper;
-import com.fasterxml.jackson.databind.node.ObjectNode;
-import com.fasterxml.jackson.datatype.jsr310.JavaTimeModule;
+import tools.jackson.databind.ObjectMapper;
+import tools.jackson.databind.node.ObjectNode;
 import org.bouncycastle.asn1.x500.X500Name;
 import org.bouncycastle.cert.X509v3CertificateBuilder;
 import org.bouncycastle.cert.jcajce.JcaX509CertificateConverter;
@@ -127,7 +126,6 @@ class AppendOnlyFileAuditLogTest {
         // Modify line 2 (the middle entry) and reload.
         List<String> lines = Files.readAllLines(file, StandardCharsets.UTF_8);
         ObjectMapper mapper = new ObjectMapper();
-        mapper.registerModule(new JavaTimeModule());
         ObjectNode node = (ObjectNode) mapper.readTree(lines.get(1));
         // Flip the compliance flag — surgical, single-bit modification.
         node.put("compliant", !node.get("compliant").asBoolean());
@@ -328,7 +326,6 @@ class AppendOnlyFileAuditLogTest {
 
         List<String> lines = Files.readAllLines(file, StandardCharsets.UTF_8);
         ObjectMapper mapper = new ObjectMapper();
-        mapper.registerModule(new JavaTimeModule());
         ObjectNode node = (ObjectNode) mapper.readTree(lines.get(1));
         node.put("compliant", !node.get("compliant").asBoolean());
         lines.set(1, mapper.writeValueAsString(node));
@@ -356,7 +353,6 @@ class AppendOnlyFileAuditLogTest {
     private static void flipComplianceOfLine(Path file, int index) throws IOException {
         List<String> lines = Files.readAllLines(file, StandardCharsets.UTF_8);
         ObjectMapper mapper = new ObjectMapper();
-        mapper.registerModule(new JavaTimeModule());
         ObjectNode node = (ObjectNode) mapper.readTree(lines.get(index));
         node.put("compliant", !node.get("compliant").asBoolean());
         lines.set(index, mapper.writeValueAsString(node));
@@ -423,15 +419,15 @@ class AppendOnlyFileAuditLogTest {
     }
 
     /**
-     * A limitation, stated in README.md ("Hash-chained append-only audit
-     * log"): every entry is verified with the algorithm configured now, and
-     * an entry does not record its own. A rotation from an RSA key to an EC
-     * key therefore leaves the entries signed before it unverifiable,
-     * although the old certificate is listed as retired and nothing has been
-     * tampered with.
+     * An entry does not record the algorithm it was signed with. Until 1.8.0
+     * every entry was verified with the algorithm configured now, so a
+     * rotation from an RSA key to an EC key left the entries signed before it
+     * unverifiable, although the old certificate was listed as retired and
+     * nothing had been tampered with. Since 1.9.0 an entry is checked with
+     * the algorithms of the key it is checked under.
      */
     @Test
-    void aChainSignedBeforeAChangeOfAlgorithmDoesNotVerifyAfterIt() throws Exception {
+    void aChainSignedBeforeAChangeOfKeyTypeStillVerifiesAfterIt() throws Exception {
         Path file = tempDir.resolve("rotation-other-algorithm.jsonl");
         EphemeralReceiptSigner rsaSigner = new EphemeralReceiptSigner(2048);
         AppendOnlyFileAuditLog beforeRotation = new AppendOnlyFileAuditLog(file.toString(), rsaSigner);
@@ -448,7 +444,17 @@ class AppendOnlyFileAuditLogTest {
         afterRotation.initialise();
 
         assertThat(afterRotation.size()).isEqualTo(1);
-        assertThat(afterRotation.verifyChainIntegrity()).isFalse();
+        assertThat(afterRotation.verifyChainIntegrity()).isTrue();
+
+        // And the chain goes on under the new key, verified as one.
+        afterRotation.append(sampleRequest("2", true, "VERIFY"));
+        assertThat(afterRotation.verifyChainIntegrity()).isTrue();
+        // The retired certificate is what makes the earlier entry verify.
+        GatekeeperKeyDirectory withoutTheRetired = new GatekeeperKeyDirectory(ecSigner, "");
+        withoutTheRetired.initialise();
+        AppendOnlyFileAuditLog unlisted = new AppendOnlyFileAuditLog(file.toString(), ecSigner, 0, withoutTheRetired);
+        unlisted.initialise();
+        assertThat(unlisted.verifyChainIntegrity()).isFalse();
     }
 
     private ConfiguredReceiptSigner ecSigner() throws Exception {

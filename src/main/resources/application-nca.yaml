@@ -51,53 +51,66 @@ gatekeeper:
   security:
     mtls:
       enabled: true
+      # Whether the issuer of each client certificate that holds a role is
+      # asked if the certificate is revoked (1.9.0): by OCSP, then by CRL, at
+      # the addresses in the certificate, when it is first seen and then at
+      # the interval. Only a known revocation refuses a certificate; one about
+      # which no statement can be had is let through and counted on
+      # GET /v1/gatekeeper/health. A revocation, once seen, is kept in the
+      # file named by `path` (beside the audit log unless set).
+      revocation:
+        enabled: ${GATEKEEPER_MTLS_REVOCATION_ENABLED:true}
+        interval-seconds: ${GATEKEEPER_MTLS_REVOCATION_INTERVAL_SECONDS:3600}
       # Subject attribute of the client certificate used as the request
       # principal: its exact value, read from the encoded name. A subject in
       # which the attribute is missing or repeated is not authenticated.
       #
-      # Swedish Expisoft-issued organisationscertifikat (the standard
-      # client-cert format used by Finansinspektionen and Swedish FEs)
-      # carry the org/myndighetsnummer in the SERIALNUMBER attribute,
-      # not the CN. For those certs, prefer SERIALNUMBER as the
-      # principal because it is a stable unique identifier:
+      # The subject attribute a caller is named by. The client certificates
+      # of the three parties are assumed to be qualified certificates from
+      # issuers on the EU trusted lists (Regulation (EU) No 910/2014). Such
+      # a certificate names its holder in organizationIdentifier (OID
+      # 2.5.4.97) as a registration scheme, a country code and the
+      # registration number, for example NTRSE-<organisation number>
+      # (ETSI EN 319 412-1, clause 5.1.4). That attribute stays the same
+      # when the certificate is renewed:
       #
-      #   principal-attribute: SERIALNUMBER
+      #   principal-attribute: 2.5.4.97
       #
-      # The default below is CN, which is what most non-Swedish NCAs would
-      # use. (principal-regex was removed in 1.6.0; setting it now fails
-      # start-up.)
+      # The default below is CN. (principal-regex was removed in 1.6.0;
+      # setting it now fails start-up.)
       principal-attribute: CN
     roles:
-      # Map client-cert principals (extracted via principal-attribute above) to
-      # gatekeeper roles. First-match-wins. SUPERVISOR has full access; FE is
-      # limited to verify/confirm and key-lifecycle events.
+      # Which caller holds which role. A pattern is matched against the
+      # whole value of the attribute above, and the first that matches
+      # decides. SUPERVISOR has full access; FE is limited to verify, confirm
+      # and key-lifecycle events; SETTLEMENT_RAIL to settlement verification.
       #
-      # The mappings below are ILLUSTRATIVE TEMPLATES for the reference
-      # build — they do not match real Expisoft-issued client certs. A
-      # real Swedish deployment overrides them with patterns matching the
-      # NCA's actual client-cert PKI. Two realistic patterns:
+      # EACH PATTERN HAS TO NAME ONE PARTY EXACTLY. A role is read from the
+      # subject alone, so a pattern that matches a family of names (^FE-.*$,
+      # ^.* AB$, any organisation number) gives the role to every
+      # certificate in that family that any CA in the truststore issues.
       #
-      #   When principal-attribute is SERIALNUMBER (org/myndighetsnr):
-      #     - cn-pattern: "^202100-4235$"          # Finansinspektionen
+      # The three patterns below are PLACEHOLDERS. Each begins with (?!),
+      # which matches nothing, so until a pattern is replaced no certificate
+      # has its role, whatever its name. Replace each with the exact value in
+      # that party's certificate; with principal-attribute 2.5.4.97, for
+      # example:
+      #
+      #     - cn-pattern: "^NTRSE-2021004235$"    # Finansinspektionen
       #       roles: [SUPERVISOR]
-      #     - cn-pattern: "^556[0-9]{4}-[0-9]{4}$" # any Swedish AB org-nr
+      #     - cn-pattern: "^NTRSE-5564801213$"    # Getswish AB
       #       roles: [FE]
+      #     - cn-pattern: "^NTRSE-2021002684$"    # Sveriges riksbank
+      #       roles: [SETTLEMENT_RAIL]
       #
-      #   When principal-attribute is CN (organisation name):
-      #     - cn-pattern: "^Finansinspektionen$"
-      #       roles: [SUPERVISOR]
-      #     - cn-pattern: "^GetSwish AB$|^.* AB$"
-      #       roles: [FE]
-      #
-      # The first form (SERIALNUMBER-based) is recommended because
-      # organisation numbers are stable across renames; CN can be edited
-      # by Expisoft on certificate renewal.
+      # The form of the value is the issuer's: read it off the certificate.
+      # A pattern that is not a regular expression stops the start.
       mappings:
-        - cn-pattern: "^FI-.*$|^supervisor-.*$|^NCA-.*$"
+        - cn-pattern: "(?!)REPLACE-WITH-THE-EXACT-NAME-OF-THE-SUPERVISOR"
           roles: [SUPERVISOR]
-        - cn-pattern: "^FE-.*$|^GetSwish.*$|^.*-FE$"
+        - cn-pattern: "(?!)REPLACE-WITH-THE-EXACT-NAME-OF-THE-ISSUER"
           roles: [FE]
-        - cn-pattern: "^RAIL-.*$|^railgate-.*$"
+        - cn-pattern: "(?!)REPLACE-WITH-THE-EXACT-NAME-OF-THE-SETTLEMENT-RAIL"
           roles: [SETTLEMENT_RAIL]
       # Empty default-roles = deny by default if no pattern matches. This
       # is the safe production posture; an unauthenticated client cert that
@@ -216,8 +229,9 @@ gatekeeper:
   #            input (the UTF-8 bytes of thisEntryHashHex), stored on the entry
   #            outside the hash. A TSA failure writes the entry without a token;
   #            GET /v1/gatekeeper/health reports untimestampedEntries.
-  #            The TSA call is made while the append lock is held, so its
-  #            timeouts bound the extra latency of every audited request.
+  #            The TSA call is made while the append lock is held, so
+  #            read-timeout-ms, the time for the whole exchange, bounds the
+  #            extra latency of every audited request.
   #   anchor — the chain head is time-stamped every anchor-interval-seconds and
   #            {headSequenceNumber, headHashHex, tokenBase64, genTime} is appended
   #            (fsynced) to anchor-path. Latest on GET /v1/gatekeeper/anchor,

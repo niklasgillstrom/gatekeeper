@@ -213,6 +213,51 @@ public interface ApprovalRegistry {
     }
 
     /**
+     * What the issuer states with its confirmation and the registry keeps
+     * with the entry (1.9.0): its own time of the issuance or refusal, and,
+     * for a refusal, why no certificate was issued. Until 1.8.0 both were
+     * accepted and never read, so the registry showed that an approved key
+     * got no certificate and not why.
+     *
+     * @param timestamp the issuer's time, as sent
+     * @param nonIssuanceReason the issuer's reason for a refusal, as sent
+     */
+    record IssuerStatement(String timestamp, String nonIssuanceReason) {
+
+        /** No statement: what the confirmations of 1.8.0 and earlier recorded. */
+        public static final IssuerStatement NONE = new IssuerStatement(null, null);
+    }
+
+    /**
+     * As {@link #confirm(String, String, boolean, String, boolean, IssuedCertificate)},
+     * also keeping the issuer's statement on the entry: {@code issuerTimestamp}
+     * always, {@code nonIssuanceReason} when {@code issued} is false. The two
+     * shipped registries store it; this default, for other implementations,
+     * drops it.
+     */
+    default Optional<RegistryEntry> confirm(String verificationId,
+                                            String submittedNonce,
+                                            boolean issued,
+                                            String actualPublicKeyFingerprint,
+                                            boolean publicKeyMatch,
+                                            IssuedCertificate issuedCertificate,
+                                            IssuerStatement statement)
+            throws NonceMismatchException, CertificateAlreadyRegisteredException {
+        return confirm(verificationId, submittedNonce, issued, actualPublicKeyFingerprint,
+                publicKeyMatch, issuedCertificate);
+    }
+
+    /**
+     * Keep the issuer's statement on an entry. Shared by both registries and
+     * by journal replay. The reason is kept for a refusal only: with a
+     * certificate issued there is nothing it explains.
+     */
+    static void applyIssuerStatement(RegistryEntry entry, boolean issued, IssuerStatement statement) {
+        entry.setIssuerTimestamp(statement.timestamp());
+        entry.setNonIssuanceReason(issued ? null : statement.nonIssuanceReason());
+    }
+
+    /**
      * Thrown by {@link #confirm} when the submitted nonce does not match
      * the one bound to the verificationId at verify time. Distinct from
      * an empty Optional (which means "no such verificationId") so the
@@ -234,7 +279,8 @@ public interface ApprovalRegistry {
     class CertificateAlreadyRegisteredException extends RuntimeException {
         public CertificateAlreadyRegisteredException(String verificationId, String holderVerificationId) {
             super("The certificate confirmed for verificationId=" + verificationId
-                    + " is already registered under verificationId=" + holderVerificationId);
+                    + ", or another certificate for the same key and Swish number, is already registered "
+                    + "under verificationId=" + holderVerificationId);
         }
     }
 
@@ -274,7 +320,8 @@ public interface ApprovalRegistry {
      * Whether a key-lifecycle event may move an entry from {@code from} to
      * {@code to}. Only a confirmed issuance ({@code VERIFIED_AND_ISSUED}) has
      * a key lifecycle; a superseded key may still be revoked or
-     * decommissioned; {@code REVOKED} and {@code DECOMMISSIONED} are final.
+     * decommissioned; {@code DECOMMISSIONED} is final, and {@code REVOKED} is
+     * final for every lifecycle event: only {@link #reinstate} undoes it.
      */
     static boolean isAllowedStatusChange(RegistryStatus from, RegistryStatus to) {
         if (to == RegistryStatus.SUPERSEDED) {
@@ -294,12 +341,60 @@ public interface ApprovalRegistry {
      */
     static void applyStatusChange(RegistryEntry entry, RegistryStatus target, String changedAt,
                                   String reason, String successorVerificationId) {
+        if (target == RegistryStatus.REVOKED) {
+            // What a reinstatement returns the entry to.
+            entry.setStatusBeforeRevocation(entry.getStatus());
+        }
         entry.setStatus(target);
         entry.setStatusChangedAt(changedAt);
         entry.setStatusChangeReason(reason);
         if (target == RegistryStatus.SUPERSEDED) {
             entry.setSuccessorVerificationId(successorVerificationId);
         }
+    }
+
+    /**
+     * Lift a revocation (1.9.0): return a {@code REVOKED} entry to the status
+     * it had when it was revoked, {@code VERIFIED_AND_ISSUED} or
+     * {@code SUPERSEDED}, so that its certificate is answered as before the
+     * revocation. Refused from every other status. The check and the change
+     * are one atomic step, and the file-backed registry journals an applied
+     * reinstatement as a {@code REINSTATE} operation before applying it.
+     *
+     * <p>Until 1.8.0 nothing undid a revocation. The client that verified a
+     * key may revoke its certificate, so one stolen client certificate could
+     * revoke every certificate that client had verified, and each customer
+     * then needed a new key and a new certificate. Who may reinstate is
+     * decided by the caller ({@code KeyLifecycleService}: the supervisor
+     * only).</p>
+     *
+     * <p>The default throws {@link UnsupportedOperationException}, as
+     * {@link #changeStatus} does.</p>
+     *
+     * @param reason why the revocation is lifted, stored on the entry
+     */
+    default StatusChange reinstate(String verificationId, String reason) {
+        throw new UnsupportedOperationException(
+                getClass().getName() + " does not support reinstating a revoked entry");
+    }
+
+    /**
+     * The status a reinstatement gives a revoked entry: {@code SUPERSEDED}
+     * when it was revoked from there, otherwise {@code VERIFIED_AND_ISSUED},
+     * the only other status a revocation is allowed from.
+     */
+    static RegistryStatus statusAfterReinstatement(RegistryEntry entry) {
+        return entry.getStatusBeforeRevocation() == RegistryStatus.SUPERSEDED
+                ? RegistryStatus.SUPERSEDED
+                : RegistryStatus.VERIFIED_AND_ISSUED;
+    }
+
+    /** Apply a reinstatement to an entry. Shared by both registries and by journal replay. */
+    static void applyReinstatement(RegistryEntry entry, RegistryStatus restored, String changedAt, String reason) {
+        entry.setStatus(restored);
+        entry.setStatusChangedAt(changedAt);
+        entry.setStatusChangeReason(reason);
+        entry.setStatusBeforeRevocation(null);
     }
 
     /** The three statuses {@link #changeStatus} can set. */
@@ -479,6 +574,41 @@ public interface ApprovalRegistry {
     }
 
     /**
+     * The entry that holds a certificate for this key and this Swish number,
+     * if one does (1.9.0). A key has one certificate for a Swish number: a
+     * renewal takes a new key, so a verification of a key that already has
+     * its certificate for that number is refused before anything is written
+     * ({@code VerificationService}), and {@link #confirm} stores no second
+     * one. The status of the holder does not matter: a revoked or
+     * decommissioned certificate still counts.
+     *
+     * <p>The default finds none.</p>
+     */
+    default Optional<RegistryEntry> findCertificateHolder(String publicKeyFingerprint, String customerSwishNumber) {
+        return Optional.empty();
+    }
+
+    /**
+     * Refuse a confirmation that would store a certificate for {@code entry}
+     * when another entry already holds one for the same key and Swish number.
+     * Called as {@link #requireCertificateNotRegistered} is, under the same
+     * lock: two verifications of one key can both be open, and only the first
+     * confirmed gets its certificate stored.
+     *
+     * @param holders the entries that hold a certificate for the key and
+     *     number of {@code entry}
+     */
+    static void requireKeyWithoutCertificate(Collection<RegistryEntry> holders, RegistryEntry entry) {
+        Optional<RegistryEntry> holder = holders.stream()
+                .filter(e -> !e.getVerificationId().equals(entry.getVerificationId()))
+                .findFirst();
+        if (holder.isPresent()) {
+            throw new CertificateAlreadyRegisteredException(entry.getVerificationId(),
+                    holder.get().getVerificationId());
+        }
+    }
+
+    /**
      * Which entry {@link #findByIssuedCertificate} returns when more than
      * one stores the certificate: an entry that a key-lifecycle event has
      * moved to {@code SUPERSEDED}, {@code REVOKED} or {@code DECOMMISSIONED}
@@ -545,18 +675,23 @@ public interface ApprovalRegistry {
      * is expected and correct:</p>
      *
      * <ul>
-     *   <li>Pre-existing keys verified for the first time when the
-     *       gatekeeper flow is introduced (the key existed before the
-     *       registry did).</li>
-     *   <li>Certificate renewal: same key, new certificate, new
-     *       verification.</li>
-     *   <li>Re-verification after registry transition from EBA to NCA.</li>
+     *   <li>A verification that never led to a stored certificate, made
+     *       again: a refusal, a confirmation that was never sent, an
+     *       anomaly.</li>
+     *   <li>The same key verified for another Swish number.</li>
      * </ul>
      *
-     * <p>Blocking duplicate fingerprints would prevent legitimate
-     * operations and force unnecessary key regeneration with no security
-     * benefit — the key never left the HSM, which is exactly what the
-     * attestation proves.</p>
+     * <p>What is not allowed since 1.9.0 is a second certificate for the same
+     * key and the same Swish number: a renewal takes a new key
+     * ({@link ApprovalRegistry#findCertificateHolder}). Until 1.8.0 the same
+     * key and number could be verified and confirmed again without limit,
+     * each time with a new certificate.</p>
+     *
+     * <p>The fields a confirmation, a key-lifecycle event or a reinstatement
+     * changes are {@code volatile}: they are written under the registry's
+     * lock and read without it, by settlement among others, and a
+     * revocation has to be seen by the next reader whichever thread it runs
+     * on.</p>
      */
     @Data
     @Builder(toBuilder = true)
@@ -578,10 +713,10 @@ public interface ApprovalRegistry {
          * {@code VerificationController} therefore strips it per response
          * instead of the field carrying {@code @JsonIgnore}.</p>
          */
-        private String confirmationNonce;
+        private volatile String confirmationNonce;
         private boolean compliant;
         private String publicKeyFingerprint;
-        private String actualPublicKeyFingerprint;
+        private volatile String actualPublicKeyFingerprint;
         private String customerOrganisationNumber;
         private String customerSwishNumber;
         private String supplierIdentifier;
@@ -614,22 +749,39 @@ public interface ApprovalRegistry {
          */
         private String verificationPrincipal;
         private String verificationTimestamp;
-        private String confirmationTimestamp;
-        private RegistryStatus status;
-        private boolean certificateReceived;
-        private String issuedCertificatePem;
-        private String issuedCertificateSerial;
-        private String issuedCertificateIssuerDn;
+        private volatile String confirmationTimestamp;
+        /**
+         * The issuer's own time of the issuance or refusal, as it stated it
+         * in the confirmation (1.9.0). {@code confirmationTimestamp} is the
+         * gatekeeper's clock.
+         */
+        private volatile String issuerTimestamp;
+        /**
+         * Why no certificate was issued, as the issuer stated it in a
+         * confirmation with {@code issued=false} (1.9.0); {@code null}
+         * otherwise.
+         */
+        private volatile String nonIssuanceReason;
+        private volatile RegistryStatus status;
+        private volatile boolean certificateReceived;
+        private volatile String issuedCertificatePem;
+        private volatile String issuedCertificateSerial;
+        private volatile String issuedCertificateIssuerDn;
         /**
          * ISO-8601 instant of the latest key-lifecycle status change
          * ({@code SUPERSEDED}, {@code REVOKED}, {@code DECOMMISSIONED});
          * {@code null} while the entry has had none. Earlier changes are in
          * the journal and the audit log, not on the entry.
          */
-        private String statusChangedAt;
+        private volatile String statusChangedAt;
         /** Free-text reason given with the latest status change. */
-        private String statusChangeReason;
+        private volatile String statusChangeReason;
         /** For {@code SUPERSEDED}: the verificationId of the successor key, when given. */
-        private String successorVerificationId;
+        private volatile String successorVerificationId;
+        /**
+         * For {@code REVOKED}: the status the entry was revoked from, which a
+         * reinstatement returns it to (1.9.0); {@code null} otherwise.
+         */
+        private volatile RegistryStatus statusBeforeRevocation;
     }
 }

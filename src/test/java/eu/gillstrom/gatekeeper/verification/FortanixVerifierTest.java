@@ -1,8 +1,8 @@
 package eu.gillstrom.gatekeeper.verification;
 
-import com.fasterxml.jackson.databind.ObjectMapper;
-import com.fasterxml.jackson.databind.node.ArrayNode;
-import com.fasterxml.jackson.databind.node.ObjectNode;
+import tools.jackson.databind.ObjectMapper;
+import tools.jackson.databind.node.ArrayNode;
+import tools.jackson.databind.node.ObjectNode;
 import eu.gillstrom.gatekeeper.testsupport.TestPki;
 import org.bouncycastle.asn1.ASN1ObjectIdentifier;
 import org.bouncycastle.asn1.DERSequence;
@@ -75,7 +75,7 @@ class FortanixVerifierTest {
     }
 
     private static X509Certificate statementOf(String json) throws Exception {
-        byte[] der = Base64.getDecoder().decode(MAPPER.readTree(json).path("attestation_statement").path("statement").asText());
+        byte[] der = Base64.getDecoder().decode(MAPPER.readTree(json).path("attestation_statement").path("statement").asString());
         return (X509Certificate) CertificateFactory.getInstance("X.509").generateCertificate(new java.io.ByteArrayInputStream(der));
     }
 
@@ -104,7 +104,7 @@ class FortanixVerifierTest {
     @DisplayName("One changed byte in the documented statement breaks its signature")
     void tamperedSampleIsRefused() throws Exception {
         ObjectNode n = (ObjectNode) MAPPER.readTree(sample());
-        byte[] der = Base64.getDecoder().decode(n.path("attestation_statement").path("statement").asText());
+        byte[] der = Base64.getDecoder().decode(n.path("attestation_statement").path("statement").asString());
         der[200] ^= 0x01;
         ((ObjectNode) n.get("attestation_statement")).put("statement", Base64.getEncoder().encodeToString(der));
 

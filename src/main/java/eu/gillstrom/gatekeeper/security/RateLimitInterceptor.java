@@ -13,6 +13,7 @@ import org.springframework.http.HttpStatus;
 import org.springframework.security.web.util.matcher.IpAddressMatcher;
 import org.springframework.stereotype.Component;
 import org.springframework.web.servlet.HandlerInterceptor;
+import org.springframework.web.servlet.HandlerMapping;
 
 import java.security.Principal;
 import java.time.Duration;
@@ -33,9 +34,11 @@ import java.util.regex.Pattern;
  * reference-default (mTLS disabled) still gets a usable default
  * protection.</p>
  *
- * <p>Bucket selection is per path family. The verify-batch endpoint is
- * assigned a separate, stricter bucket by default because a single request
- * can exercise the full verification pipeline for dozens of entities — a
+ * <p>Bucket selection is per path family, read from the endpoint pattern the
+ * request was matched to and not from the URI the client wrote. The
+ * verify-batch endpoint is assigned a separate, stricter bucket by default
+ * because a single request can exercise the full verification pipeline for
+ * dozens of entities — a
  * naïve uniform limit would either let batch abuse the per-request bucket or
  * throttle interactive single-entity use. The settlement endpoint
  * ({@code POST /api/v1/verify}) gets its own, much larger bucket because it
@@ -229,7 +232,7 @@ public class RateLimitInterceptor implements HandlerInterceptor {
     @Override
     public boolean preHandle(HttpServletRequest request, HttpServletResponse response, Object handler)
             throws Exception {
-        String path = request.getRequestURI();
+        String path = endpoint(request);
 
         // Liveness and OpenAPI docs are exempt — they must remain reachable
         // for liveness probes and operator tooling even under load.
@@ -272,6 +275,25 @@ public class RateLimitInterceptor implements HandlerInterceptor {
               + "\"bucket\":\"" + store.name() + "\","
               + "\"retryAfterSeconds\":" + retryAfterSeconds + "}");
         return false;
+    }
+
+    /**
+     * The endpoint a request goes to: the pattern Spring MVC matched it to,
+     * for example <code>/v1/attestation/{countryCode}/verify/batch</code>.
+     *
+     * <p>Until 1.8.0 the bucket was chosen from the request URI as the client
+     * wrote it. {@code /v1/attestation/SE/verif%79/batch} reaches the batch
+     * endpoint but does not contain {@code /verify/batch}, so it drew on the
+     * {@code verify} bucket, sixty times the size of {@code batch}; a country
+     * code of {@code registry} moved a request in the same way. The pattern
+     * holds nothing the client wrote.</p>
+     *
+     * <p>Every handler mapping sets the pattern before the interceptors run.
+     * Without one the URI is used, so that a request is never unlimited.</p>
+     */
+    private static String endpoint(HttpServletRequest request) {
+        Object pattern = request.getAttribute(HandlerMapping.BEST_MATCHING_PATTERN_ATTRIBUTE);
+        return pattern == null ? request.getRequestURI() : pattern.toString();
     }
 
     /**

@@ -200,4 +200,40 @@ class TimestampingConfigAndHttpTest {
         assertThat(ts.anchorStore()).as("anchors on disk can be checked").isPresent();
         assertThat(ts.timestampHashHex("ab".repeat(32))).isEmpty();
     }
+
+    /**
+     * In {@code entry} mode the TSA is called under the append lock. Until
+     * 1.8.0 the read timeout bounded each read, so a TSA that sent a byte now
+     * and then held the lock, and every audited request behind it.
+     */
+    @Test
+    void aTsaThatDripsItsAnswerHoldsAnAppendNoLongerThanTheReadTimeout() throws Exception {
+        server.createContext("/drip", exchange -> {
+            exchange.getRequestBody().readAllBytes();
+            exchange.sendResponseHeaders(200, 100_000);
+            try {
+                for (int i = 0; i < 200; i++) {
+                    exchange.getResponseBody().write('x');
+                    exchange.getResponseBody().flush();
+                    Thread.sleep(50);
+                }
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+        });
+        Path trust = tsa.writeTrustPem(tempDir.resolve("tsa-trust.pem"));
+        Path audit = tempDir.resolve("drip.jsonl");
+        AuditTimestamping ts = new AuditTimestamping("entry", url.replace("/tsa", "/drip"), "SHA-256", "", 300, 300,
+                trust.toString(), 3600, audit + ".tsa-anchors.jsonl", 300);
+        AppendOnlyFileAuditLog log = new AppendOnlyFileAuditLog(audit.toString(), new EphemeralReceiptSigner(2048),
+                0, null, ts);
+        log.initialise();
+
+        long start = System.nanoTime();
+        AuditEntry e = log.append(new AuditAppendRequest("CN=fe", "VERIFY", "v-1", "cmVx", null, true));
+
+        assertThat(java.time.Duration.ofNanos(System.nanoTime() - start)).isLessThan(java.time.Duration.ofSeconds(5));
+        assertThat(e.timestampTokenBase64()).as("written without a token").isNull();
+        assertThat(log.untimestampedEntryCount()).hasValue(1);
+    }
 }

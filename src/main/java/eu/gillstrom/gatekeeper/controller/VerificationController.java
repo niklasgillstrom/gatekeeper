@@ -6,6 +6,7 @@ import io.swagger.v3.oas.annotations.media.Schema;
 import io.swagger.v3.oas.annotations.responses.ApiResponse;
 import io.swagger.v3.oas.annotations.tags.Tag;
 import jakarta.validation.Valid;
+import jakarta.validation.constraints.NotNull;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
@@ -13,11 +14,14 @@ import org.springframework.web.bind.annotation.*;
 import org.springframework.web.server.ResponseStatusException;
 import eu.gillstrom.gatekeeper.model.*;
 import eu.gillstrom.gatekeeper.service.ApprovalRegistry;
+import eu.gillstrom.gatekeeper.service.KeyAlreadyRegisteredException;
 import eu.gillstrom.gatekeeper.service.VerificationService;
 import eu.gillstrom.gatekeeper.verification.TrustAnchors;
 
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 
 /**
  * NCA Gatekeeper API Controller.
@@ -125,7 +129,13 @@ public class VerificationController {
         responses = {
             @ApiResponse(responseCode = "200", description = "Signed verification receipt",
                 content = @Content(schema = @Schema(implementation = VerificationResponse.class))),
-            @ApiResponse(responseCode = "400", description = "Invalid request format")
+            @ApiResponse(responseCode = "400", description = "Invalid request format, including a "
+                    + "request without customerOrganisationNumber or customerSwishNumber "
+                    + "(required since 1.9.0)"),
+            @ApiResponse(responseCode = "409", description = "KEY_ALREADY_REGISTERED (1.9.0): a "
+                    + "certificate is already registered for this key and this Swish number. A key "
+                    + "has one certificate for a Swish number, and a renewal takes a new key. "
+                    + "Nothing is registered and no receipt is issued.")
         }
     )
     public ResponseEntity<VerificationResponse> verify(
@@ -134,6 +144,18 @@ public class VerificationController {
         request.setCountryCode(countryCode.toUpperCase(Locale.ROOT));
         VerificationResponse response = verificationService.verify(request);
         return ResponseEntity.ok(response);
+    }
+
+    /**
+     * A verification, single or in a batch, of a key that already has its
+     * certificate for the Swish number named: 409, nothing registered.
+     */
+    @ExceptionHandler(KeyAlreadyRegisteredException.class)
+    public ResponseEntity<Map<String, String>> keyAlreadyRegistered(KeyAlreadyRegisteredException refusal) {
+        Map<String, String> body = new LinkedHashMap<>();
+        body.put("reason", KeyAlreadyRegisteredException.REASON);
+        body.put("message", refusal.getMessage());
+        return ResponseEntity.status(HttpStatus.CONFLICT).body(body);
     }
 
     // =========================================================================
@@ -154,7 +176,9 @@ public class VerificationController {
             issued — it extracts the public key and verifies the match itself.
             
             If the certificate was not issued, a non-issuance notice with
-            timestamp and reason is required.
+            timestamp and reason is required. Since 1.9.0 both are kept on the
+            registry entry (issuerTimestamp, nonIssuanceReason), and a notice
+            without a reason is refused.
             
             Anomalies (e.g. certificate issued despite NON-COMPLIANT status,
             or public key mismatch) are flagged in the response and in the
@@ -163,13 +187,20 @@ public class VerificationController {
         responses = {
             @ApiResponse(responseCode = "200", description = "Confirmation processed",
                 content = @Content(schema = @Schema(implementation = IssuanceConfirmationResponse.class))),
-            @ApiResponse(responseCode = "400", description = "Invalid confirmation format, "
+            @ApiResponse(responseCode = "400", description = "Invalid confirmation format "
+                    + "(since 1.9.0 including one without swishNumber, organisationNumber or "
+                    + "issued, and one with issued=false and no nonIssuanceReason), "
                     + "or submitted confirmationNonce does not match the nonce bound to the "
                     + "verificationId at verify time (Step-7 replay attempt)"),
-            @ApiResponse(responseCode = "409", description = "The submitted signing certificate "
-                    + "is already registered under another verification. An issued certificate "
-                    + "is recorded on one registry entry only; the entry confirmed is left "
-                    + "unchanged and its nonce unspent."),
+            @ApiResponse(responseCode = "409", description = "ANOMALY_CERTIFICATE_ALREADY_REGISTERED: "
+                    + "the submitted signing certificate, or another certificate for the same key "
+                    + "and Swish number, is already registered under another verification; an "
+                    + "issued certificate is recorded on one registry entry only, and a key has "
+                    + "one certificate for a Swish number. "
+                    + "ANOMALY_CUSTOMER_MISMATCH (1.9.0): swishNumber or organisationNumber is not "
+                    + "the customer of the verification, or the organisation (O) or common name "
+                    + "(CN) in the certificate's subject is not. In every case the entry confirmed "
+                    + "is left unchanged and its nonce unspent."),
             @ApiResponse(responseCode = "404", description = "No verification with this ID "
                     + "in this jurisdiction that this client may confirm. The same response "
                     + "is returned for an unknown verificationId, for one belonging to "
@@ -204,6 +235,13 @@ public class VerificationController {
             // The certificate is already stored on another registry entry;
             // nothing was changed. 409 with the service's signed response,
             // audited as a CONFIRM entry like the nonce mismatch.
+            return ResponseEntity.status(HttpStatus.CONFLICT).body(response);
+        }
+        if (response.getRegistryStatus()
+                == IssuanceConfirmationResponse.RegistryStatus.ANOMALY_CUSTOMER_MISMATCH) {
+            // The confirmation names another customer than the verification;
+            // nothing was changed. 409 with the service's signed response,
+            // audited as a CONFIRM entry.
             return ResponseEntity.status(HttpStatus.CONFLICT).body(response);
         }
         return ResponseEntity.ok(response);
@@ -246,7 +284,7 @@ public class VerificationController {
             // (@NotBlank publicKey, the @Size ceilings on the attestation
             // blobs) was enforced for a single verify and ignored for the
             // 200 elements of a batch.
-            @Valid @RequestBody List<@Valid VerificationRequest> requests) {
+            @Valid @RequestBody List<@NotNull @Valid VerificationRequest> requests) {
         if (requests.size() > MAX_BATCH_SIZE) {
             throw new ResponseStatusException(HttpStatus.CONTENT_TOO_LARGE,
                     "Batch contains " + requests.size() + " entries; the maximum is "

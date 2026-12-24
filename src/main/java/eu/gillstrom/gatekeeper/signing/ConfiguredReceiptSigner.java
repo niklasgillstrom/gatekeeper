@@ -114,6 +114,12 @@ public class ConfiguredReceiptSigner implements ReceiptSigner {
             @Value("${gatekeeper.signing.keystore-type:PKCS12}") String keystoreType,
             @Value("${gatekeeper.signing.provider-class:}") String providerClass,
             @Value("${gatekeeper.signing.provider-config:}") String providerConfig) {
+        // Before the keystore is opened: the name alone decides.
+        if (!SigningAlgorithms.isAllowed(algorithm)) {
+            throw new IllegalStateException("gatekeeper.signing.algorithm " + algorithm + " is not one of "
+                    + SigningAlgorithms.ALLOWED + ". Refusing to start: hsm and railgate accept receipts "
+                    + "and verdicts signed with these algorithms only.");
+        }
         this.algorithm = algorithm;
         this.keystoreType = keystoreType == null || keystoreType.isBlank() ? "PKCS12" : keystoreType.trim();
         String where = isBlank(keystorePath) ? "keystore type " + this.keystoreType : keystorePath;

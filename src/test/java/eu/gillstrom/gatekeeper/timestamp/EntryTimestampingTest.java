@@ -3,9 +3,8 @@ package eu.gillstrom.gatekeeper.timestamp;
 import ch.qos.logback.classic.Logger;
 import ch.qos.logback.classic.spi.ILoggingEvent;
 import ch.qos.logback.core.read.ListAppender;
-import com.fasterxml.jackson.databind.ObjectMapper;
-import com.fasterxml.jackson.databind.node.ObjectNode;
-import com.fasterxml.jackson.datatype.jsr310.JavaTimeModule;
+import tools.jackson.databind.ObjectMapper;
+import tools.jackson.databind.node.ObjectNode;
 import eu.gillstrom.gatekeeper.audit.AppendOnlyFileAuditLog;
 import eu.gillstrom.gatekeeper.audit.AuditAppendRequest;
 import eu.gillstrom.gatekeeper.audit.AuditEntry;
@@ -123,9 +122,9 @@ class EntryTimestampingTest {
         log.append(request("v-2"));
         assertThat(log.verifyChainIntegrity()).isTrue();
 
-        ObjectMapper mapper = new ObjectMapper().registerModule(new JavaTimeModule());
+        ObjectMapper mapper = new ObjectMapper();
         List<String> lines = new ArrayList<>(Files.readAllLines(file, StandardCharsets.UTF_8));
-        String firstToken = mapper.readTree(lines.get(0)).get("timestampTokenBase64").asText();
+        String firstToken = mapper.readTree(lines.get(0)).get("timestampTokenBase64").asString();
         ObjectNode second = (ObjectNode) mapper.readTree(lines.get(1));
         second.put("timestampTokenBase64", firstToken);
         lines.set(1, mapper.writeValueAsString(second));
@@ -177,7 +176,7 @@ class EntryTimestampingTest {
         var health = new ObjectMapper().readTree(mvc.perform(get("/v1/gatekeeper/health")).andReturn()
                 .getResponse().getContentAsString());
 
-        assertThat(health.get("timestampingMode").asText()).isEqualTo("entry");
+        assertThat(health.get("timestampingMode").asString()).isEqualTo("entry");
         assertThat(health.get("untimestampedEntries").asLong()).isEqualTo(1);
         assertThat(health.has("latestTimestampAnchorGenTime")).isFalse();
         assertThat(health.has("activeKeyAttested")).isFalse();

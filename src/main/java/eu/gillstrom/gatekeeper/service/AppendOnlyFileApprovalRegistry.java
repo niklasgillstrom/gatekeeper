@@ -1,13 +1,11 @@
 package eu.gillstrom.gatekeeper.service;
 
 import com.fasterxml.jackson.annotation.JsonInclude;
-import com.fasterxml.jackson.core.JsonProcessingException;
-import com.fasterxml.jackson.databind.DeserializationFeature;
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
-import com.fasterxml.jackson.databind.SerializationFeature;
-import com.fasterxml.jackson.databind.node.ObjectNode;
-import com.fasterxml.jackson.datatype.jsr310.JavaTimeModule;
+import tools.jackson.core.JacksonException;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.MapperFeature;
+import tools.jackson.databind.json.JsonMapper;
+import tools.jackson.databind.node.ObjectNode;
 import jakarta.annotation.PostConstruct;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -52,7 +50,7 @@ import java.util.stream.Collectors;
  *
  * <h2>Journal format</h2>
  *
- * <p>One operation per line, UTF-8 JSON. Two operation types:</p>
+ * <p>One operation per line, UTF-8 JSON. Four operation types:</p>
  *
  * <ul>
  *   <li><strong>{@code REGISTER}</strong> — emitted by
@@ -65,7 +63,10 @@ import java.util.stream.Collectors;
  *       {@code issuedCertificatePem}, {@code issuedCertificateSerial} and
  *       {@code issuedCertificateIssuerDn}. Lines written before 1.5.0 lack
  *       those four fields and replay without a stored certificate and with
- *       a {@code null} {@code confirmationTimestamp}.</li>
+ *       a {@code null} {@code confirmationTimestamp}. Since 1.9.0 the line
+ *       also carries what the issuer stated: {@code issuerTimestamp} and, for
+ *       a refusal, {@code nonIssuanceReason}. Earlier lines lack both and
+ *       replay without them.</li>
  *   <li><strong>{@code STATUS_CHANGE}</strong> — emitted by
  *       {@code changeStatus(...)} for an applied key-lifecycle event. Carries
  *       {@code verificationId}, {@code status} (the new status:
@@ -74,18 +75,33 @@ import java.util.stream.Collectors;
  *       {@code reason} and {@code successorVerificationId}. Journals written
  *       before this operation existed contain none and replay unchanged. A
  *       build that predates it skips such lines as an unknown op type, so
- *       downgrading loses the status changes.</li>
+ *       downgrading to one loses the status changes.</li>
+ *   <li><strong>{@code REINSTATE}</strong> (1.9.0) — emitted by
+ *       {@code reinstate(...)} when a revocation is lifted. Carries
+ *       {@code verificationId}, {@code status} (the status the entry returns
+ *       to: {@code VERIFIED_AND_ISSUED} or {@code SUPERSEDED}),
+ *       {@code previousStatus} ({@code REVOKED}), {@code statusChangedAt}
+ *       and {@code reason}. 1.8.0 refuses to start on a journal that holds
+ *       one, as on any operation it does not know.</li>
  * </ul>
  *
  * <p>On startup the journal is replayed in order: each {@code REGISTER}
- * creates an entry; each {@code CONFIRM} applies the confirmation
- * outcome to the existing entry. A {@code CONFIRM} for an unknown
- * {@code verificationId} is logged at WARN and skipped — this should
- * not happen with disciplined writes but is recoverable. A
- * {@code STATUS_CHANGE} is applied when its entry exists and the change is
- * allowed from the entry's replayed status
- * ({@link ApprovalRegistry#isAllowedStatusChange}); otherwise it is logged at
- * WARN and skipped.</p>
+ * creates an entry, each {@code CONFIRM} applies the confirmation outcome to
+ * the existing entry, each {@code STATUS_CHANGE} moves the entry when the
+ * change is allowed from its replayed status
+ * ({@link ApprovalRegistry#isAllowedStatusChange}), and each {@code REINSTATE}
+ * returns a revoked entry to the status it was revoked from. A line that is not a
+ * record, that names an unknown operation or {@code verificationId}, that
+ * registers or confirms a {@code verificationId} a second time, or that
+ * records a change or a reinstatement that is not allowed is not one this
+ * registry wrote there,
+ * and the registry refuses to start, as the audit log does on a damaged
+ * chain. The one exception is the last line when it has no newline: it is the
+ * remains of an append that did not complete, was never acknowledged, and is
+ * ignored. Until 1.8.0 such a line was logged at WARN and skipped, so a
+ * damaged {@code STATUS_CHANGE} made a revoked certificate valid again at the
+ * next start; a repeated {@code REGISTER} or {@code CONFIRM} was applied, with
+ * the same result.</p>
  *
  * <p>Permissions: at every start, for a new journal and for an existing
  * one, the implementation attempts to set POSIX permissions to
@@ -93,7 +109,10 @@ import java.util.stream.Collectors;
  * execution continues.</p>
  *
  * <p>Concurrency: writes are serialised under a {@link ReentrantLock};
- * reads return snapshots from the in-memory index.</p>
+ * reads return snapshots from the in-memory index. Since 1.9.0 the journal
+ * is held for this process with a file lock
+ * ({@link eu.gillstrom.gatekeeper.util.JournalLock}), so a second gatekeeper
+ * process started on the same file refuses to start.</p>
  *
  * <p>Legal basis: see {@link ApprovalRegistry} javadoc.</p>
  */
@@ -106,33 +125,34 @@ public class AppendOnlyFileApprovalRegistry implements ApprovalRegistry {
     private static final String OP_REGISTER = "REGISTER";
     private static final String OP_CONFIRM = "CONFIRM";
     private static final String OP_STATUS_CHANGE = "STATUS_CHANGE";
+    private static final String OP_REINSTATE = "REINSTATE";
 
     private final Path journalPath;
     private final JournalAppender journal;
-    private final ObjectMapper json;
+    private final JsonMapper json;
     private final ConcurrentHashMap<String, RegistryEntry> entries = new ConcurrentHashMap<>();
     private final ReentrantLock writeLock = new ReentrantLock();
+    /** The entries that hold a certificate, by serial and by key and Swish number. */
+    private final CertificateIndex certificates = new CertificateIndex();
 
     public AppendOnlyFileApprovalRegistry(
             @Value("${gatekeeper.registry.path:/var/lib/gatekeeper/approval-registry.jsonl}") String path) {
         this.journalPath = Paths.get(path);
         this.journal = new JournalAppender(journalPath);
-        @SuppressWarnings("deprecation")
-        ObjectMapper mapper = new ObjectMapper()
-                .registerModule(new JavaTimeModule())
-                .disable(SerializationFeature.WRITE_DATES_AS_TIMESTAMPS)
-                .disable(SerializationFeature.FAIL_ON_EMPTY_BEANS)
-                .disable(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES)
-                .setSerializationInclusion(JsonInclude.Include.NON_NULL);
-        this.json = mapper;
+        // Fields in declaration order and without nulls, as in journals written
+        // before 1.9.0 (Jackson 3 sorts them alphabetically unless told not to).
+        this.json = JsonMapper.builder()
+                .disable(MapperFeature.SORT_PROPERTIES_ALPHABETICALLY)
+                .changeDefaultPropertyInclusion(v -> v.withValueInclusion(JsonInclude.Include.NON_NULL))
+                .build();
     }
 
     @PostConstruct
     void initialise() throws IOException {
+        // Before the journal is read or created: a second process stops here.
+        eu.gillstrom.gatekeeper.util.JournalLock.hold(journalPath, "gatekeeper.registry.path");
         if (Files.notExists(journalPath)) {
-            if (journalPath.getParent() != null) {
-                Files.createDirectories(journalPath.getParent());
-            }
+            // JournalLock.hold above has created the directory.
             Files.createFile(journalPath);
             applyPosixPermissions(journalPath);
             log.info("AppendOnlyFileApprovalRegistry initialised: created new empty journal at {}", journalPath);
@@ -144,105 +164,185 @@ public class AppendOnlyFileApprovalRegistry implements ApprovalRegistry {
         applyPosixPermissions(journalPath);
 
         // Replay the journal to rebuild the in-memory index.
-        int registerCount = 0;
-        int confirmCount = 0;
-        int statusChangeCount = 0;
-        int skipped = 0;
-        boolean lastLineIsARecord = false;
-        try (var lines = Files.lines(journalPath, StandardCharsets.UTF_8)) {
-            for (String line : (Iterable<String>) lines::iterator) {
-                if (line.isBlank()) {
-                    continue;
-                }
-                lastLineIsARecord = false;
-                try {
-                    JsonNode op = json.readTree(line);
-                    lastLineIsARecord = true;
-                    String opType = op.path("op").asText();
-                    if (OP_REGISTER.equals(opType)) {
-                        RegistryEntry entry = json.treeToValue(op.path("entry"), RegistryEntry.class);
-                        entries.put(entry.getVerificationId(), entry);
-                        registerCount++;
-                    } else if (OP_CONFIRM.equals(opType)) {
-                        String verificationId = op.path("verificationId").asText();
-                        RegistryEntry existing = entries.get(verificationId);
-                        if (existing == null) {
-                            log.warn("Replay: CONFIRM for unknown verificationId={} — skipping", verificationId);
-                            skipped++;
-                            continue;
-                        }
-                        applyConfirmation(existing,
-                                op.path("confirmationTimestamp").asText(null),
-                                op.path("issued").asBoolean(),
-                                op.path("actualPublicKeyFingerprint").asText(null),
-                                op.path("publicKeyMatch").asBoolean(),
-                                issuedCertificateFrom(op));
-                        // A journalled CONFIRM is proof the nonce was spent,
-                        // so replay must consume it too — otherwise a restart
-                        // would make an already-used nonce valid again.
-                        existing.setConfirmationNonce(null);
-                        confirmCount++;
-                    } else if (OP_STATUS_CHANGE.equals(opType)) {
-                        if (replayStatusChange(op)) {
-                            statusChangeCount++;
-                        } else {
-                            skipped++;
-                        }
-                    } else {
-                        log.warn("Replay: unknown op type {} — skipping line", opType);
-                        skipped++;
-                    }
-                } catch (JsonProcessingException e) {
-                    log.warn("Replay: malformed line skipped: {}", e.getMessage());
-                    skipped++;
-                }
-            }
-        }
-        // A last line that is a whole record but has no newline after it was
-        // read and applied above. It gets its newline now: the next append
-        // removes whatever follows the last newline (JournalAppender). A last
-        // line that is not a record is left for that append to remove.
-        if (lastLineIsARecord && journal.terminateLastLine()) {
+        Replay replay = new Replay();
+        journal.forEachLine(replay);
+        if (replay.lastRecordLacksNewline) {
+            // It was read and applied. It gets its newline now: the next append
+            // removes whatever follows the last newline (JournalAppender).
+            journal.terminateLastLine();
             log.warn("Replay: the last record of {} was not followed by a newline; one was added", journalPath);
         }
         log.info("AppendOnlyFileApprovalRegistry initialised: replayed {} REGISTER + {} CONFIRM ops "
-                + "+ {} STATUS_CHANGE ops from {} ({} entries in index, {} skipped)",
-                registerCount, confirmCount, statusChangeCount, journalPath, entries.size(), skipped);
+                + "+ {} STATUS_CHANGE ops + {} REINSTATE ops from {} ({} entries in index)",
+                replay.registers, replay.confirms, replay.statusChanges, replay.reinstatements, journalPath,
+                entries.size());
+    }
+
+    /** Applies the journal's lines to {@link #entries}, in order, and counts them. */
+    private final class Replay implements JournalAppender.LineReader {
+
+        private int registers;
+        private int confirms;
+        private int statusChanges;
+        private int reinstatements;
+        private boolean lastRecordLacksNewline;
+        /** The entries a {@code CONFIRM} has been replayed for. */
+        private final java.util.Set<String> confirmed = new java.util.HashSet<>();
+
+        @Override
+        public void line(int number, String line, boolean whole) {
+            if (line.isBlank()) {
+                return;
+            }
+            JsonNode op;
+            try {
+                op = json.readTree(line);
+            } catch (JacksonException e) {
+                if (whole) {
+                    throw damaged(number, "is not a record", e);
+                }
+                // An append that did not complete: nothing it held was
+                // acknowledged. The next append removes it (JournalAppender).
+                log.warn("Replay: line {} of {} is the remains of an append that did not complete and is ignored",
+                        number, journalPath);
+                return;
+            }
+            String opType = op.path("op").asString("");
+            try {
+                switch (opType) {
+                    case OP_REGISTER -> {
+                        replayRegister(op);
+                        registers++;
+                    }
+                    case OP_CONFIRM -> {
+                        replayConfirm(op, confirmed);
+                        confirms++;
+                    }
+                    case OP_STATUS_CHANGE -> {
+                        replayStatusChange(op);
+                        statusChanges++;
+                    }
+                    case OP_REINSTATE -> {
+                        replayReinstate(op);
+                        reinstatements++;
+                    }
+                    default -> throw new IllegalArgumentException("unknown op type '" + opType + "'");
+                }
+            } catch (JacksonException | IllegalArgumentException e) {
+                throw damaged(number, "cannot be applied", e);
+            }
+            lastRecordLacksNewline = !whole;
+        }
     }
 
     /**
-     * Apply one journalled {@code STATUS_CHANGE}. Returns {@code false}, after
-     * a WARN, when the entry is unknown, the status is not a lifecycle status,
-     * or the change is not allowed from the entry's replayed status: the
-     * journal only ever records allowed changes, so any of these means the
-     * line is not one this registry wrote in that order.
+     * The refusal to start on a journal with a line that this registry cannot
+     * have written there. Until 1.8.0 such a line was logged at WARN and
+     * skipped, and when it recorded a revocation, the revoked certificate was
+     * answered as valid again after the restart.
      */
-    private boolean replayStatusChange(JsonNode op) {
-        String verificationId = op.path("verificationId").asText();
-        RegistryEntry existing = entries.get(verificationId);
-        if (existing == null) {
-            log.warn("Replay: STATUS_CHANGE for unknown verificationId={} — skipping", verificationId);
-            return false;
+    private IllegalStateException damaged(int lineNumber, String problem, Exception cause) {
+        return new IllegalStateException("Approval-registry journal " + journalPath.toAbsolutePath() + ": line "
+                + lineNumber + " " + problem + " (" + cause.getMessage() + "). Refusing to start: without the line, "
+                + "what it recorded would be missing from the registry, a revocation for instance. Restore the "
+                + "journal from a backup, or correct the line after comparing it with the audit log.", cause);
+    }
+
+    private void replayRegister(JsonNode op) {
+        RegistryEntry entry = json.treeToValue(op.path("entry"), RegistryEntry.class);
+        if (entry == null || entry.getVerificationId() == null) {
+            throw new IllegalArgumentException("REGISTER without an entry or its verificationId");
         }
-        RegistryStatus target;
-        try {
-            target = RegistryStatus.valueOf(op.path("status").asText());
-        } catch (IllegalArgumentException e) {
-            log.warn("Replay: STATUS_CHANGE with unknown status '{}' for verificationId={} — skipping",
-                    op.path("status").asText(), verificationId);
-            return false;
+        // A verificationId is registered once. A second REGISTER would put the
+        // entry back as it was first written, without what followed.
+        if (entries.putIfAbsent(entry.getVerificationId(), entry) != null) {
+            throw new IllegalArgumentException("a second REGISTER for verificationId '"
+                    + entry.getVerificationId() + "'");
         }
+    }
+
+    /**
+     * Applies one journalled {@code CONFIRM}. A confirmation spends the
+     * entry's nonce, so the journal holds at most one for an entry, and it
+     * comes before any {@code STATUS_CHANGE} (a change is allowed only from a
+     * confirmed status). A second one would set the status again and so
+     * undo a revocation.
+     */
+    private void replayConfirm(JsonNode op, java.util.Set<String> confirmed) {
+        RegistryEntry existing = replayedEntry(op);
+        if (!confirmed.add(existing.getVerificationId())) {
+            throw new IllegalArgumentException("a second CONFIRM for verificationId '"
+                    + existing.getVerificationId() + "'");
+        }
+        applyConfirmation(existing,
+                op.path("confirmationTimestamp").asString(null),
+                flag(op, "issued"),
+                op.path("actualPublicKeyFingerprint").asString(null),
+                flag(op, "publicKeyMatch"),
+                issuedCertificateFrom(op),
+                // Absent from a journal written by 1.8.0 or earlier.
+                new IssuerStatement(op.path("issuerTimestamp").asString(null),
+                        op.path("nonIssuanceReason").asString(null)));
+        // A journalled CONFIRM is proof the nonce was spent, so replay must
+        // consume it too — otherwise a restart would make an already-used
+        // nonce valid again.
+        existing.setConfirmationNonce(null);
+    }
+
+    /**
+     * Applies one journalled {@code STATUS_CHANGE}. The journal only ever
+     * records allowed changes, so a status that is not a lifecycle status, or
+     * a change that is not allowed from the entry's replayed status, means
+     * that the line is not one this registry wrote in that order.
+     */
+    private void replayStatusChange(JsonNode op) {
+        RegistryEntry existing = replayedEntry(op);
+        RegistryStatus target = RegistryStatus.valueOf(op.path("status").asString(""));
         if (!ApprovalRegistry.isLifecycleStatus(target)
                 || !ApprovalRegistry.isAllowedStatusChange(existing.getStatus(), target)) {
-            log.warn("Replay: STATUS_CHANGE {} -> {} for verificationId={} is not an allowed transition — skipping",
-                    existing.getStatus(), target, verificationId);
-            return false;
+            throw new IllegalArgumentException("STATUS_CHANGE " + existing.getStatus() + " -> " + target
+                    + " is not an allowed transition");
         }
         ApprovalRegistry.applyStatusChange(existing, target,
-                op.path("statusChangedAt").asText(null),
-                op.path("reason").asText(null),
-                op.path("successorVerificationId").asText(null));
-        return true;
+                op.path("statusChangedAt").asString(null),
+                op.path("reason").asString(null),
+                op.path("successorVerificationId").asString(null));
+    }
+
+    /**
+     * Applies one journalled {@code REINSTATE}. The journal only ever records
+     * a reinstatement of a revoked entry, to the status that entry was
+     * revoked from, so anything else means that the line is not one this
+     * registry wrote in that order.
+     */
+    private void replayReinstate(JsonNode op) {
+        RegistryEntry existing = replayedEntry(op);
+        RegistryStatus restored = RegistryStatus.valueOf(op.path("status").asString(""));
+        if (existing.getStatus() != RegistryStatus.REVOKED
+                || restored != ApprovalRegistry.statusAfterReinstatement(existing)) {
+            throw new IllegalArgumentException("REINSTATE " + existing.getStatus() + " -> " + restored
+                    + " is not the reinstatement of a revoked entry");
+        }
+        ApprovalRegistry.applyReinstatement(existing, restored,
+                op.path("statusChangedAt").asString(null),
+                op.path("reason").asString(null));
+    }
+
+    private static boolean flag(JsonNode op, String property) {
+        JsonNode value = op.path(property);
+        if (!value.isBoolean()) {
+            throw new IllegalArgumentException("'" + property + "' is missing or not true or false");
+        }
+        return value.booleanValue();
+    }
+
+    private RegistryEntry replayedEntry(JsonNode op) {
+        String verificationId = op.path("verificationId").asString("");
+        RegistryEntry existing = entries.get(verificationId);
+        if (existing == null) {
+            throw new IllegalArgumentException("no earlier REGISTER for verificationId '" + verificationId + "'");
+        }
+        return existing;
     }
 
     private void applyPosixPermissions(Path path) {
@@ -322,13 +422,24 @@ public class AppendOnlyFileApprovalRegistry implements ApprovalRegistry {
             entry.setStatus(null); // Awaiting confirmation
         }
 
-        appendOp(OP_REGISTER, verificationId, mapper -> mapper
-                .createObjectNode()
-                .put("op", OP_REGISTER)
-                .set("entry", json.valueToTree(entry)));
+        writeLock.lock();
+        try {
+            // A verificationId is registered once, as replay requires of the
+            // journal. Checked before the append: nothing is journalled for a
+            // registration that is refused.
+            if (entries.containsKey(verificationId)) {
+                throw new IllegalStateException("verificationId '" + verificationId + "' is already registered");
+            }
+            appendOp(OP_REGISTER, verificationId, mapper -> mapper
+                    .createObjectNode()
+                    .put("op", OP_REGISTER)
+                    .set("entry", json.valueToTree(entry)));
 
-        entries.put(verificationId, entry);
-        return entry;
+            entries.put(verificationId, entry);
+            return entry;
+        } finally {
+            writeLock.unlock();
+        }
     }
 
     /**
@@ -356,6 +467,25 @@ public class AppendOnlyFileApprovalRegistry implements ApprovalRegistry {
                                            String actualPublicKeyFingerprint,
                                            boolean publicKeyMatch,
                                            IssuedCertificate issuedCertificate) {
+        return confirm(verificationId, submittedNonce, issued, actualPublicKeyFingerprint, publicKeyMatch,
+                issuedCertificate, IssuerStatement.NONE);
+    }
+
+    /**
+     * {@inheritDoc}
+     *
+     * <p>The statement is journalled with the {@code CONFIRM} line, as
+     * {@code issuerTimestamp} and, for a refusal, {@code nonIssuanceReason};
+     * a line without them, as 1.8.0 and earlier wrote it, replays as before.</p>
+     */
+    @Override
+    public Optional<RegistryEntry> confirm(String verificationId,
+                                           String submittedNonce,
+                                           boolean issued,
+                                           String actualPublicKeyFingerprint,
+                                           boolean publicKeyMatch,
+                                           IssuedCertificate issuedCertificate,
+                                           IssuerStatement statement) {
         writeLock.lock();
         try {
             RegistryEntry entry = entries.get(verificationId);
@@ -372,7 +502,7 @@ public class AppendOnlyFileApprovalRegistry implements ApprovalRegistry {
                             expectedNonce.getBytes(java.nio.charset.StandardCharsets.UTF_8),
                             submittedNonce.getBytes(java.nio.charset.StandardCharsets.UTF_8))) {
                 log.warn("Nonce mismatch on confirm for verificationId={} — possible Step-7 replay attempt",
-                        verificationId);
+                        eu.gillstrom.gatekeeper.util.LogText.of(verificationId));
                 throw new NonceMismatchException(verificationId);
             }
 
@@ -386,8 +516,14 @@ public class AppendOnlyFileApprovalRegistry implements ApprovalRegistry {
             if (storesCertificate) {
                 // Before the journal append: a refused confirmation is no
                 // state transition, exactly like a nonce mismatch.
-                ApprovalRegistry.requireCertificateNotRegistered(entries.values(), verificationId, issuedCertificate);
+                ApprovalRegistry.requireCertificateNotRegistered(
+                        certificates.withSerialOf(issuedCertificate), verificationId, issuedCertificate);
+                ApprovalRegistry.requireKeyWithoutCertificate(
+                        certificates.withKeyAndNumber(entry.getPublicKeyFingerprint(),
+                                entry.getCustomerSwishNumber()),
+                        entry);
             }
+            String nonIssuanceReason = issued ? null : statement.nonIssuanceReason();
             appendOp(OP_CONFIRM, verificationId, mapper -> {
                 ObjectNode op = mapper
                         .createObjectNode()
@@ -402,13 +538,19 @@ public class AppendOnlyFileApprovalRegistry implements ApprovalRegistry {
                     op.put("issuedCertificateSerial", issuedCertificate.serialHex());
                     op.put("issuedCertificateIssuerDn", issuedCertificate.issuerDn());
                 }
+                if (statement.timestamp() != null) {
+                    op.put("issuerTimestamp", statement.timestamp());
+                }
+                if (nonIssuanceReason != null) {
+                    op.put("nonIssuanceReason", nonIssuanceReason);
+                }
                 return op;
             });
 
             // Durable now. The nonce is spent: a replay finds null and is
             // rejected by the check above.
             applyConfirmation(entry, confirmationTimestamp, issued, actualPublicKeyFingerprint,
-                    publicKeyMatch, issuedCertificate);
+                    publicKeyMatch, issuedCertificate, statement);
             entry.setConfirmationNonce(null);
 
             return Optional.of(entry);
@@ -428,9 +570,11 @@ public class AppendOnlyFileApprovalRegistry implements ApprovalRegistry {
                                    boolean issued,
                                    String actualPublicKeyFingerprint,
                                    boolean publicKeyMatch,
-                                   IssuedCertificate issuedCertificate) {
+                                   IssuedCertificate issuedCertificate,
+                                   IssuerStatement statement) {
         entry.setConfirmationTimestamp(confirmationTimestamp);
         entry.setCertificateReceived(issued);
+        ApprovalRegistry.applyIssuerStatement(entry, issued, statement);
 
         if (entry.isCompliant() && issued && publicKeyMatch) {
             entry.setStatus(RegistryStatus.VERIFIED_AND_ISSUED);
@@ -439,6 +583,8 @@ public class AppendOnlyFileApprovalRegistry implements ApprovalRegistry {
                 entry.setIssuedCertificatePem(issuedCertificate.pem());
                 entry.setIssuedCertificateSerial(issuedCertificate.serialHex());
                 entry.setIssuedCertificateIssuerDn(issuedCertificate.issuerDn());
+                // Last: a lookup finds the entry once everything it reads is set.
+                certificates.add(entry);
             }
         } else if (entry.isCompliant() && issued && !publicKeyMatch) {
             entry.setStatus(RegistryStatus.ANOMALY_PUBLIC_KEY_MISMATCH);
@@ -503,10 +649,51 @@ public class AppendOnlyFileApprovalRegistry implements ApprovalRegistry {
         }
     }
 
+    /**
+     * {@inheritDoc}
+     *
+     * <p>Runs under {@link #writeLock}, like {@link #changeStatus}: the check,
+     * the {@code REINSTATE} journal line and the in-memory change are one
+     * step, and a journal failure leaves the entry revoked.</p>
+     */
+    @Override
+    public StatusChange reinstate(String verificationId, String reason) {
+        writeLock.lock();
+        try {
+            RegistryEntry entry = entries.get(verificationId);
+            if (entry == null) {
+                return StatusChange.notFound();
+            }
+            RegistryStatus current = entry.getStatus();
+            if (current != RegistryStatus.REVOKED) {
+                return StatusChange.refused(current);
+            }
+            RegistryStatus restored = ApprovalRegistry.statusAfterReinstatement(entry);
+            String changedAt = Instant.now().toString();
+            appendOp(OP_REINSTATE, verificationId, mapper -> {
+                ObjectNode op = mapper
+                        .createObjectNode()
+                        .put("op", OP_REINSTATE)
+                        .put("verificationId", verificationId)
+                        .put("status", restored.name())
+                        .put("previousStatus", current.name())
+                        .put("statusChangedAt", changedAt);
+                if (reason != null) {
+                    op.put("reason", reason);
+                }
+                return op;
+            });
+            ApprovalRegistry.applyReinstatement(entry, restored, changedAt, reason);
+            return StatusChange.applied(current, restored, changedAt);
+        } finally {
+            writeLock.unlock();
+        }
+    }
+
     private static IssuedCertificate issuedCertificateFrom(JsonNode op) {
-        String pem = op.path("issuedCertificatePem").asText(null);
-        String serialHex = op.path("issuedCertificateSerial").asText(null);
-        String issuerDn = op.path("issuedCertificateIssuerDn").asText(null);
+        String pem = op.path("issuedCertificatePem").asString(null);
+        String serialHex = op.path("issuedCertificateSerial").asString(null);
+        String issuerDn = op.path("issuedCertificateIssuerDn").asString(null);
         if (pem == null || serialHex == null || issuerDn == null) {
             return null;
         }
@@ -515,7 +702,7 @@ public class AppendOnlyFileApprovalRegistry implements ApprovalRegistry {
 
     @FunctionalInterface
     private interface OpBuilder {
-        JsonNode build(ObjectMapper mapper);
+        JsonNode build(JsonMapper mapper);
     }
 
     private void appendOp(String opType, String verificationId, OpBuilder builder) {
@@ -591,9 +778,15 @@ public class AppendOnlyFileApprovalRegistry implements ApprovalRegistry {
 
     @Override
     public Optional<RegistryEntry> findByIssuedCertificate(BigInteger serial, X500Principal issuer) {
-        return entries.values().stream()
+        return certificates.withSerial(serial).stream()
                 .filter(e -> ApprovalRegistry.issuedCertificateMatches(e, serial, issuer))
                 .max(ApprovalRegistry.certificatePrecedence());
+    }
+
+    @Override
+    public Optional<RegistryEntry> findCertificateHolder(String publicKeyFingerprint, String customerSwishNumber) {
+        // The index holds an entry under a key and a number only once it stores a certificate for them.
+        return certificates.withKeyAndNumber(publicKeyFingerprint, customerSwishNumber).stream().findFirst();
     }
 
     @Override

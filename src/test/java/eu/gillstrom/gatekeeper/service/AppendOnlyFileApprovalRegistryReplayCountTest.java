@@ -12,8 +12,6 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.slf4j.LoggerFactory;
 
-import java.nio.charset.StandardCharsets;
-import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.util.concurrent.ExecutorService;
@@ -23,9 +21,8 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
 
 /**
- * Replaying {@code STATUS_CHANGE} lines: which are applied and which are
- * skipped, as the start-up summary counts them; and a status change releases
- * the registry's write lock.
+ * The start-up summary counts the replayed records by kind; and a status
+ * change releases the registry's write lock.
  */
 class AppendOnlyFileApprovalRegistryReplayCountTest {
 
@@ -55,37 +52,29 @@ class AppendOnlyFileApprovalRegistryReplayCountTest {
                 new ApprovalRegistry.IssuedCertificate("PEM-" + id, serial, ISSUER));
     }
 
-    private static String statusChange(String id, String status) {
-        return "{\"op\":\"STATUS_CHANGE\",\"verificationId\":\"" + id + "\",\"status\":\"" + status
-                + "\",\"statusChangedAt\":\"2026-10-30T12:00:00Z\"}\n";
-    }
-
     @Test
-    void theStartUpSummaryCountsAppliedAndSkippedStatusChanges() throws Exception {
+    void theStartUpSummaryCountsEachKindOfRecord() throws Exception {
         Path journal = tempDir.resolve("registry.jsonl");
         AppendOnlyFileApprovalRegistry first = new AppendOnlyFileApprovalRegistry(journal.toString());
         first.initialise();
         issued(first, "A", "a1");
         issued(first, "B", "b2");
+        issued(first, "C", "c3");
         assertThat(first.changeStatus("A", RegistryStatus.REVOKED, "compromise", null).isApplied()).isTrue();
-        Files.writeString(journal, Files.readString(journal)
-                + statusChange("UNKNOWN", "REVOKED")                // no such entry
-                + statusChange("B", "NOT_A_STATUS")                 // no such status
-                + statusChange("B", "VERIFIED_AND_ISSUED")          // not a lifecycle status
-                + statusChange("A", "SUPERSEDED"),                  // not allowed from REVOKED
-                StandardCharsets.UTF_8);
-
+        assertThat(first.changeStatus("C", RegistryStatus.REVOKED, "compromise", null).isApplied()).isTrue();
+        assertThat(first.reinstate("C", "revoked by mistake").isApplied()).isTrue();
         logs.list.clear();
         AppendOnlyFileApprovalRegistry second = new AppendOnlyFileApprovalRegistry(journal.toString());
         second.initialise();
 
         assertThat(second.lookup("A").orElseThrow().getStatus()).isEqualTo(RegistryStatus.REVOKED);
         assertThat(second.lookup("B").orElseThrow().getStatus()).isEqualTo(RegistryStatus.VERIFIED_AND_ISSUED);
+        assertThat(second.lookup("C").orElseThrow().getStatus()).isEqualTo(RegistryStatus.VERIFIED_AND_ISSUED);
         assertThat(logs.list).filteredOn(e -> e.getLevel() == Level.INFO)
                 .map(ILoggingEvent::getFormattedMessage)
                 .anySatisfy(m -> assertThat(m)
-                        .contains("replayed 2 REGISTER + 2 CONFIRM ops + 1 STATUS_CHANGE ops from ")
-                        .endsWith("(2 entries in index, 4 skipped)"));
+                        .contains("replayed 3 REGISTER + 3 CONFIRM ops + 2 STATUS_CHANGE ops + 1 REINSTATE ops from ")
+                        .endsWith("(3 entries in index)"));
     }
 
     @Test
@@ -99,6 +88,23 @@ class AppendOnlyFileApprovalRegistryReplayCountTest {
         try {
             assertThat(other.submit(() -> registry.changeStatus("L", RegistryStatus.DECOMMISSIONED, "retired", null))
                     .get().isApplied()).isTrue();
+            assertTimeoutPreemptively(Duration.ofSeconds(10), () -> issued(registry, "M", "d4"));
+        } finally {
+            other.shutdownNow();
+        }
+    }
+
+    @Test
+    void aReinstatementReleasesTheWriteLockForOtherThreads() throws Exception {
+        AppendOnlyFileApprovalRegistry registry =
+                new AppendOnlyFileApprovalRegistry(tempDir.resolve("lock-reinstate.jsonl").toString());
+        registry.initialise();
+        issued(registry, "L", "c3");
+        assertThat(registry.changeStatus("L", RegistryStatus.REVOKED, "compromise", null).isApplied()).isTrue();
+
+        ExecutorService other = Executors.newSingleThreadExecutor();
+        try {
+            assertThat(other.submit(() -> registry.reinstate("L", "revoked by mistake")).get().isApplied()).isTrue();
             assertTimeoutPreemptively(Duration.ofSeconds(10), () -> issued(registry, "M", "d4"));
         } finally {
             other.shutdownNow();

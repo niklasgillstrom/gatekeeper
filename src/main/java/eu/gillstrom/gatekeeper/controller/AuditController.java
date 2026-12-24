@@ -20,7 +20,6 @@ import eu.gillstrom.gatekeeper.service.GatekeeperKeyDirectory;
 import eu.gillstrom.gatekeeper.signing.ReceiptSigner;
 
 import java.io.ByteArrayInputStream;
-import java.net.URLDecoder;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.time.Instant;
@@ -128,12 +127,13 @@ public class AuditController {
     @GetMapping("/entity/{principal}")
     @Operation(
         summary = "Audit entries for a given mTLS principal",
-        description = "Principal is URL-decoded and compared exactly with the recorded "
+        description = "Principal, URL-encoded once in the path, is compared exactly with the recorded "
                 + "principal: the value of the subject attribute named by gatekeeper.security.mtls.principal-attribute "
                 + "(by default the CN value, e.g. swishTL), not the full DN.")
     public ResponseEntity<List<AuditEntry>> findByEntity(@PathVariable String principal) {
-        String decoded = URLDecoder.decode(principal, StandardCharsets.UTF_8);
-        return ResponseEntity.ok(auditLog.findByPrincipal(decoded));
+        // Spring MVC has decoded the path variable. Decoding it once more, as
+        // until 1.8.0, changed a principal with a '+' or a '%' in it.
+        return ResponseEntity.ok(auditLog.findByPrincipal(principal));
     }
 
     @GetMapping("/export")

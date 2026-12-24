@@ -1,8 +1,8 @@
 package eu.gillstrom.gatekeeper.verification;
 
-import com.fasterxml.jackson.core.JsonParser;
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
+import tools.jackson.core.StreamReadFeature;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.json.JsonMapper;
 import org.bouncycastle.asn1.ASN1Integer;
 import org.bouncycastle.asn1.DERSequence;
 import org.slf4j.Logger;
@@ -132,8 +132,9 @@ public class NShieldVerifier implements HsmAttestationVerifier {
 
     static final String[] PROTECTION_ORDER = {"module", "softcard", "cardset"};
 
-    private final ObjectMapper objectMapper = new ObjectMapper()
-            .enable(JsonParser.Feature.STRICT_DUPLICATE_DETECTION);
+    private final JsonMapper objectMapper = JsonMapper.builder()
+            .enable(StreamReadFeature.STRICT_DUPLICATE_DETECTION)
+            .build();
     private final PublicKey root;
 
     public NShieldVerifier() {
@@ -188,7 +189,7 @@ public class NShieldVerifier implements HsmAttestationVerifier {
             }
 
             // WV1
-            if (!KWARN_1.equals(bundle.path("root").asText())) {
+            if (!KWARN_1.equals(bundle.path("root").asString())) {
                 result.addError("NSHIELD_WARRANT_INVALID: root is not " + KWARN_1);
                 return result;
             }
@@ -290,11 +291,11 @@ public class NShieldVerifier implements HsmAttestationVerifier {
 
     private static byte[] field(JsonNode bundle, String name) throws Refusal {
         JsonNode node = bundle.get(name);
-        if (node == null || !node.isTextual()) {
+        if (node == null || !node.isString()) {
             throw new Refusal(name + " is missing");
         }
         try {
-            return Base64.getUrlDecoder().decode(node.asText());
+            return Base64.getUrlDecoder().decode(node.asString());
         } catch (IllegalArgumentException e) {
             throw new Refusal(name + " is not base64url");
         }
@@ -428,7 +429,7 @@ public class NShieldVerifier implements HsmAttestationVerifier {
     // ---------------------------------------------------------------- WBCV
 
     private static void worldBinding(JsonNode bundle, KeyData knso, byte[] hknso, byte[] hkm) throws Refusal {
-        String suite = bundle.path("ciphersuite").asText();
+        String suite = bundle.path("ciphersuite").asString();
         if (!suite.matches("[A-Za-z0-9]+")) {
             throw new Refusal("ciphersuite is missing");
         }
@@ -852,12 +853,38 @@ public class NShieldVerifier implements HsmAttestationVerifier {
         BigInteger s = in.bignum();
         in.end("signature");
         if (mech == MECH_DSA_SHA256 && key.type() == KEY_DSA_PUBLIC) {
+            requireDsaStrength(key);
             return verifySignature("SHA256withDSA", key.publicKey(), r, s, message);
         }
         if (mech == MECH_ECDSA_SHA512 && key.type() == KEY_ECDSA_PUBLIC) {
             return verifySignature("SHA512withECDSA", key.publicKey(), r, s, message);
         }
         throw new Refusal("unsupported signature mechanism " + mech + " for key type " + key.type());
+    }
+
+    /** The smallest DSA modulus (p) a signing key of the module or the security officer may have, in bits. */
+    static final int MIN_DSA_P_BITS = 2048;
+    /** The smallest DSA subgroup order (q) such a key may have, in bits. */
+    static final int MIN_DSA_Q_BITS = 224;
+
+    /**
+     * Refuses a DSA key below 2048-bit p and 224-bit q (1.9.0). The module
+     * signing key (KML) and the security officer's key (KNSO) sign the module
+     * state, the world binding and the key generation certificate, and they
+     * come with the bundle. Until 1.8.0 the two legacy cipher suites were
+     * refused by name only: a bundle that named another suite and carried a
+     * 1024/160 key was verified, because the JDK accepts SHA256withDSA under
+     * such a key (measured on 23 December 2026). NIST SP 800-131A no longer
+     * allows signatures to be made with DSA-1024; Entrust's example bundles
+     * carry 3072/256.
+     */
+    static void requireDsaStrength(KeyData key) throws Refusal {
+        int p = key.values().get(0).bitLength();
+        int q = key.values().get(1).bitLength();
+        if (p < MIN_DSA_P_BITS || q < MIN_DSA_Q_BITS) {
+            throw new Refusal("DSA key of " + p + "/" + q + " bits is below " + MIN_DSA_P_BITS + "/"
+                    + MIN_DSA_Q_BITS);
+        }
     }
 
     private static boolean verifySignature(String algorithm, PublicKey key, BigInteger r, BigInteger s,

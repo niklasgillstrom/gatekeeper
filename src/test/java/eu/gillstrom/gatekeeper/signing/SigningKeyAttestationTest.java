@@ -4,8 +4,8 @@ import ch.qos.logback.classic.Level;
 import ch.qos.logback.classic.Logger;
 import ch.qos.logback.classic.spi.ILoggingEvent;
 import ch.qos.logback.core.read.ListAppender;
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectMapper;
 import eu.gillstrom.gatekeeper.audit.AppendOnlyFileAuditLog;
 import eu.gillstrom.gatekeeper.controller.GatekeeperController;
 import eu.gillstrom.gatekeeper.service.GatekeeperKeyDirectory;
@@ -209,23 +209,23 @@ class SigningKeyAttestationTest {
         JsonNode keys = json.readTree(mvc.perform(get("/v1/gatekeeper/keys")).andReturn().getResponse()
                 .getContentAsString());
         JsonNode a = keys.get(0).get("attestation");
-        assertThat(keys.get(0).get("status").asText()).isEqualTo("ACTIVE");
-        assertThat(a.get("vendor").asText()).isEqualTo("YUBICO");
-        assertThat(a.get("hsmSerial").asText()).isEqualTo("12345678");
+        assertThat(keys.get(0).get("status").asString()).isEqualTo("ACTIVE");
+        assertThat(a.get("vendor").asString()).isEqualTo("YUBICO");
+        assertThat(a.get("hsmSerial").asString()).isEqualTo("12345678");
         assertThat(a.get("valid").asBoolean()).isTrue();
         assertThat(a.get("chainValid").asBoolean()).isTrue();
         assertThat(a.get("publicKeyMatch").asBoolean()).isTrue();
-        assertThat(a.get("keyOrigin").asText()).isEqualTo("generated");
+        assertThat(a.get("keyOrigin").asString()).isEqualTo("generated");
         assertThat(a.get("exportable").asBoolean()).isFalse();
-        assertThat(a.get("verifiedAgainstRootSha256Hex").asText()).isEqualTo(rootSha256());
+        assertThat(a.get("verifiedAgainstRootSha256Hex").asString()).isEqualTo(rootSha256());
         assertThat(a.has("attestationSignatureValid")).as("Securosys only").isFalse();
 
         // A relying party re-verifies the published evidence against the
         // vendor root and the published certificate's key.
         List<String> published = new ArrayList<>();
-        a.get("evidence").get("certificateChainPem").forEach(n -> published.add(n.asText()));
+        a.get("evidence").get("certificateChainPem").forEach(n -> published.add(n.asString()));
         YubicoVerifier.YubicoAttestationResult again = TestRootVerifiers.yubico(root.certificate())
-                .verifyYubicoAttestation(published, parse(keys.get(0).get("certificatePem").asText()).getPublicKey());
+                .verifyYubicoAttestation(published, parse(keys.get(0).get("certificatePem").asString()).getPublicKey());
         assertThat(again.isValid()).isTrue();
 
         JsonNode health = json.readTree(mvc.perform(get("/v1/gatekeeper/health")).andReturn().getResponse()

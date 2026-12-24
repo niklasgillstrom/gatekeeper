@@ -70,6 +70,28 @@ class TimestampAnchorStoreTest {
                 .hasMessage("Timestamp anchor file corruption at line 2");
     }
 
+    /**
+     * A last line that ends in a newline is a record whose append was
+     * acknowledged. Until 1.9.0 it was removed at start-up, and ignored by the
+     * chain check, when it could not be read.
+     */
+    @Test
+    void aLastLineWithItsNewlineThatCannotBeReadIsCorruption() throws Exception {
+        Path file = tempDir.resolve("anchors.jsonl");
+        TimestampAnchorStore writer = new TimestampAnchorStore(file);
+        writer.append(record(1));
+        String damaged = Files.readString(file, StandardCharsets.UTF_8) + "{\"headSequenceNumber\":2,\n";
+        Files.writeString(file, damaged, StandardCharsets.UTF_8);
+
+        assertThatThrownBy(() -> new TimestampAnchorStore(file).load())
+                .isInstanceOf(IOException.class)
+                .hasMessageStartingWith("Timestamp anchor file corruption at line 2 of ");
+        assertThatThrownBy(() -> new TimestampAnchorStore(file).readFromDisk())
+                .isInstanceOf(IOException.class)
+                .hasMessage("Timestamp anchor file corruption at line 2");
+        assertThat(Files.readString(file, StandardCharsets.UTF_8)).as("the file is left as it was").isEqualTo(damaged);
+    }
+
     @Test
     void readingBackIgnoresATornLastLine() throws Exception {
         Path file = tempDir.resolve("anchors.jsonl");
